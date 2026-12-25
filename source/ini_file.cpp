@@ -4,6 +4,7 @@
  */
 
 #include "ini_file.hpp"
+#include "platform_utils.hpp"
 #include <mutex>
 #include <shared_mutex>
 #include <cctype> // std::toupper

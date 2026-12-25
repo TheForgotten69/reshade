@@ -7,6 +7,22 @@
 
 #include <filesystem>
 
+#ifndef _WIN32
+#include <cstdio>
+#include <ctime>
+#include <string>
+
+#define SH_DENYNO 0
+#define SH_DENYWR 0
+
+inline FILE *_wfsopen(const char *path, const wchar_t *mode, int)
+{
+	return fopen(path, std::string(mode, mode + std::char_traits<wchar_t>::length(mode)).c_str());
+}
+
+#define localtime_s(tm, time) localtime_r(time, tm)
+#endif
+
 namespace reshade::utils
 {
 	/// <summary>

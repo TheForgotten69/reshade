@@ -77,9 +77,14 @@ std::string expand_macro_string(const std::string &input, std::vector<std::pair<
 		// Allow using environment variables alongside macros
 		if (value.empty())
 		{
+#ifndef _WIN32
+			if (const char *const buf = std::getenv(std::string(input_macro_name).c_str()))
+				value = buf;
+#else
 			char buf[512] = ""; size_t buf_len = 0;
 			if (getenv_s(&buf_len, buf, sizeof(buf) - 1, std::string(input_macro_name).c_str()) == 0)
 				value = buf;
+#endif
 		}
 
 		if (colon_pos == std::string_view::npos)
