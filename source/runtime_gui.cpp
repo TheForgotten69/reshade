@@ -17,8 +17,8 @@
 #include "platform_utils.hpp"
 #ifdef __linux__
 #include "linux/input.hpp"
+#include "linux/process_environment.hpp"
 #endif
-#include "process_environment.hpp"
 #include "fonts/forkawesome.inl"
 #include <cmath> // std::abs, std::ceil, std::floor
 #include <cctype> // std::tolower

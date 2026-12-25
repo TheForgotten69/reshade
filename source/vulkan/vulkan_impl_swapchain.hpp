@@ -14,7 +14,7 @@ namespace reshade::vulkan
 	class swapchain_impl : public api::api_object_impl<VkSwapchainKHR, api::swapchain>
 	{
 	public:
-		swapchain_impl(device_impl *device, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR &create_info, void *native_window);
+		swapchain_impl(device_impl *device, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR &create_info, HWND hwnd);
 
 		api::device *get_device() final;
 
@@ -37,11 +37,11 @@ namespace reshade::vulkan
 		std::vector<VkImage> _back_buffers;
 		uint32_t _swap_index = 0;
 		bool _retired = false;
-		bool _runtime_destroyed = false;
 
+		// Images the application renders to instead, when an add-on changed the format or color space of the swap chain
 		std::vector<api::resource> _proxy_images;
-		std::vector<api::resource> _proxy_srgb_images;
-		std::vector<bool> _proxy_srgb_images_initialized;
+		api::resource _proxy_srgb_image = {};
+		bool _proxy_srgb_image_initialized = false;
 	};
 
 	template <>
@@ -49,20 +49,19 @@ namespace reshade::vulkan
 	{
 		using Handle = VkSwapchainKHR;
 
-		object_data(device_impl *device, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR &create_info, void *native_window) :
-			swapchain_impl(device, swapchain, create_info, native_window) {}
+		object_data(device_impl *device, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR &create_info, HWND hwnd) :
+			swapchain_impl(device, swapchain, create_info, hwnd) {}
 
 		using swapchain_impl::_create_info;
 		using swapchain_impl::_hwnd;
 		using swapchain_impl::_proxy_images;
-		using swapchain_impl::_proxy_srgb_images;
-		using swapchain_impl::_proxy_srgb_images_initialized;
+		using swapchain_impl::_proxy_srgb_image;
+		using swapchain_impl::_proxy_srgb_image_initialized;
 		using swapchain_impl::_back_buffers;
 		using swapchain_impl::_swap_index;
 		using swapchain_impl::_retired;
-		using swapchain_impl::_runtime_destroyed;
 
-#if VK_EXT_full_screen_exclusive && defined(_WIN32)
+#if VK_EXT_full_screen_exclusive
 		HMONITOR hmonitor = nullptr;
 #endif
 	};

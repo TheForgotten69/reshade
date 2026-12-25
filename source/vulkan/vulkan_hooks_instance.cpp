@@ -13,8 +13,9 @@
 #endif
 #ifdef __linux__
 #include "linux/input.hpp"
+#include "linux/process_environment.hpp"
+#include <dlfcn.h>
 #endif
-#include "process_environment.hpp"
 #include "lockfree_linear_map.hpp"
 #include "version.h"
 #include <vector>
@@ -22,9 +23,6 @@
 #include <algorithm> // std::find_if
 #include <mutex>
 #include <unordered_set>
-#if defined(__linux__)
-#include <dlfcn.h>
-#endif
 
 lockfree_linear_map<VkSurfaceKHR, vulkan_surface, 16> g_vulkan_surfaces;
 lockfree_linear_map<void *, vulkan_instance, 16> g_vulkan_instances;

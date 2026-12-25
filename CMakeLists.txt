@@ -249,6 +249,7 @@ set(RESHADE_SOURCE_OPENGL
 # Source files containing the Vulkan hooks and backend
 set(RESHADE_SOURCE_VULKAN
   source/vulkan/vulkan.cpp
+  source/vulkan/vulkan_application_state.hpp
   source/vulkan/vulkan_hooks.hpp
   source/vulkan/vulkan_hooks_command_list.cpp
   source/vulkan/vulkan_hooks_device.cpp
@@ -266,6 +267,10 @@ set(RESHADE_SOURCE_VULKAN
   source/vulkan/vulkan_impl_swapchain.hpp
   source/vulkan/vulkan_impl_type_convert.cpp
   source/vulkan/vulkan_impl_type_convert.hpp
+  source/vulkan/vulkan_interop.cpp
+  source/vulkan/vulkan_interop.hpp
+  source/vulkan/vulkan_swapchain_override.cpp
+  source/vulkan/vulkan_swapchain_override.hpp
 )
 # Source files containing the OpenVR/OpenXR hooks and backend
 set(RESHADE_SOURCE_VR

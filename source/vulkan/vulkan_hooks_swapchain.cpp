@@ -19,8 +19,6 @@
 #endif
 #include "lockfree_linear_map.hpp"
 #include <algorithm> // std::fill_n, std::sort, std::unique
-#include <atomic>
-#include <vector>
 
 #define vk device_impl->_dispatch_table
 
@@ -36,20 +34,9 @@ extern void create_default_view(reshade::vulkan::device_impl *device_impl, VkIma
 extern void destroy_default_view(reshade::vulkan::device_impl *device_impl, VkImage image);
 #endif
 
-static void destroy_proxy_images(reshade::vulkan::device_impl *device_impl, reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *swapchain_impl)
-{
-	for (const reshade::api::resource image : swapchain_impl->_proxy_images)
-		device_impl->destroy_resource(image);
-	for (const reshade::api::resource image : swapchain_impl->_proxy_srgb_images)
-		device_impl->destroy_resource(image);
-	swapchain_impl->_proxy_images.clear();
-	swapchain_impl->_proxy_srgb_images.clear();
-	swapchain_impl->_proxy_srgb_images_initialized.clear();
-}
-
 static void retire_swapchain(reshade::vulkan::device_impl *device_impl, reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *swapchain_impl)
 {
-	if (swapchain_impl == nullptr || swapchain_impl->_retired)
+	if (swapchain_impl->_retired)
 		return;
 
 	reshade::reset_effect_runtime(swapchain_impl);
@@ -57,7 +44,6 @@ static void retire_swapchain(reshade::vulkan::device_impl *device_impl, reshade:
 	reshade::invoke_addon_event<reshade::addon_event::destroy_swapchain>(swapchain_impl, false);
 #endif
 	reshade::destroy_effect_runtime(swapchain_impl);
-	swapchain_impl->_runtime_destroyed = true;
 	swapchain_impl->_retired = true;
 
 	// The NVIDIA driver moves the images to the new swap chain, so have to clean them up before that is created
@@ -208,37 +194,6 @@ static void dump_and_modify_swapchain_desc(VkSwapchainCreateInfoKHR &create_info
 #endif
 }
 
-// Checks that the format and color space an add-on chose for the swap chain can be used with the surface, and reverts them to those requested by the application otherwise.
-// Returns whether they still differ, in which case the application has to render to proxy images instead.
-static bool validate_swapchain_override(reshade::vulkan::device_impl *device_impl, const VkSwapchainCreateInfoKHR &application_create_info, VkSwapchainCreateInfoKHR &create_info)
-{
-	if (create_info.imageFormat == application_create_info.imageFormat && create_info.imageColorSpace == application_create_info.imageColorSpace)
-		return false;
-
-	uint32_t num_formats = 0;
-	vk.GetPhysicalDeviceSurfaceFormatsKHR(device_impl->_physical_device, create_info.surface, &num_formats, nullptr);
-	std::vector<VkSurfaceFormatKHR> formats(num_formats);
-	if (num_formats == 0 || vk.GetPhysicalDeviceSurfaceFormatsKHR(device_impl->_physical_device, create_info.surface, &num_formats, formats.data()) < VK_SUCCESS)
-		num_formats = 0;
-
-	const bool supported = reshade::vulkan::surface_format_supported(formats.data(), num_formats, create_info.imageFormat, create_info.imageColorSpace);
-	// The application renders to proxy images in its own format, which are then decoded from sRGB while copying them to the swap chain
-	if (supported && (create_info.imageFormat == application_create_info.imageFormat || reshade::vulkan::proxy_blit_decodes_srgb(reshade::vulkan::convert_format(application_create_info.imageFormat))))
-	{
-		reshade::log::message(reshade::log::level::info, "Applying add-on swap chain override: format %d, color space %d.", static_cast<int>(create_info.imageFormat), static_cast<int>(create_info.imageColorSpace));
-		return true;
-	}
-
-	reshade::log::message(reshade::log::level::warning, "Add-on swap chain override (format %d, color space %d) %s; reverting to the application's (format %d, color space %d).",
-		static_cast<int>(create_info.imageFormat), static_cast<int>(create_info.imageColorSpace),
-		supported ? "cannot be fed from the application's format" : "is not supported by the surface",
-		static_cast<int>(application_create_info.imageFormat), static_cast<int>(application_create_info.imageColorSpace));
-
-	create_info.imageFormat = application_create_info.imageFormat;
-	create_info.imageColorSpace = application_create_info.imageColorSpace;
-	return false;
-}
-
 VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSwapchainKHR *pSwapchain)
 {
 	reshade::log::message(reshade::log::level::info, "Redirecting vkCreateSwapchainKHR(device = %p, pCreateInfo = %p, pAllocator = %p, pSwapchain = %p) ...", device, pCreateInfo, pAllocator, pSwapchain);
@@ -252,11 +207,11 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 
 	// Look up window handle from surface
 	const vulkan_surface surface_info = g_vulkan_surfaces.at(create_info.surface);
-	void *const hwnd = surface_info.window;
+	HWND const hwnd = surface_info.window;
 
 	dump_and_modify_swapchain_desc(create_info, hwnd);
 
-	const bool use_proxy_images = validate_swapchain_override(device_impl, *pCreateInfo, create_info);
+	const bool use_proxy_images = reshade::vulkan::validate_swapchain_override(device_impl, *pCreateInfo, create_info);
 
 	std::vector<VkFormat> format_list;
 	VkImageFormatListCreateInfo format_list_info { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, create_info.pNext };
@@ -342,15 +297,10 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 	// Ensure all swap chain images have their memory bound immediately, since default views are created for them below
 	create_info.flags &= ~VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR;
 
-	if (use_proxy_images)
-	{
-		create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-		reshade::log::message(reshade::log::level::info, "Using Vulkan proxy swapchain images to preserve the application's render format.");
-	}
-
 	// The old swap chain is retired even if creation of the new one fails
 	if (create_info.oldSwapchain != VK_NULL_HANDLE)
-		retire_swapchain(device_impl, device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(create_info.oldSwapchain));
+		if (const auto old_swapchain_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(create_info.oldSwapchain))
+			retire_swapchain(device_impl, old_swapchain_impl);
 
 #ifdef _WIN32
 	assert(!g_in_dxgi_runtime);
@@ -360,24 +310,17 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 #ifdef _WIN32
 	g_in_dxgi_runtime = false;
 #endif
-
 	if (result < VK_SUCCESS)
 	{
 		reshade::log::message(reshade::log::level::warning, "vkCreateSwapchainKHR failed with error code %d.", static_cast<int>(result));
 		return result;
 	}
 
-#if defined(__linux__)
-	if (surface_info.kind == vulkan_wsi_kind::wayland || surface_info.kind == vulkan_wsi_kind::xcb || surface_info.kind == vulkan_wsi_kind::xlib)
-	{
-		const reshade::input::wsi_kind input_kind =
-			surface_info.kind == vulkan_wsi_kind::wayland ? reshade::input::wsi_kind::wayland :
-			surface_info.kind == vulkan_wsi_kind::xcb ? reshade::input::wsi_kind::xcb : reshade::input::wsi_kind::xlib;
-		reshade::input::register_surface(hwnd, input_kind, surface_info.display, reinterpret_cast<uintptr_t>(create_info.surface), create_info.imageExtent.width, create_info.imageExtent.height);
-	}
+#ifdef __linux__
+	reshade::input::register_surface(hwnd, surface_info.kind, surface_info.display, reinterpret_cast<uintptr_t>(create_info.surface), create_info.imageExtent.width, create_info.imageExtent.height);
 #endif
 
-	auto *const swapchain_impl = new reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR>(device_impl, *pSwapchain, create_info, hwnd);
+	const auto swapchain_impl = new reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR>(device_impl, *pSwapchain, create_info, hwnd);
 	reshade::create_effect_runtime(swapchain_impl, device_impl->_primary_graphics_queue);
 
 	device_impl->register_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR>(swapchain_impl->_orig, swapchain_impl);
@@ -416,44 +359,7 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 	}
 
 	if (use_proxy_images)
-	{
-		reshade::api::resource_desc proxy_desc = {};
-		proxy_desc.type = reshade::api::resource_type::texture_2d;
-		proxy_desc.texture.width = pCreateInfo->imageExtent.width;
-		proxy_desc.texture.height = pCreateInfo->imageExtent.height;
-		assert(pCreateInfo->imageArrayLayers <= std::numeric_limits<uint16_t>::max());
-		proxy_desc.texture.depth_or_layers = static_cast<uint16_t>(pCreateInfo->imageArrayLayers);
-		proxy_desc.texture.levels = 1;
-		proxy_desc.texture.format = reshade::vulkan::convert_format(pCreateInfo->imageFormat);
-		proxy_desc.texture.samples = 1;
-		proxy_desc.heap = reshade::api::memory_heap::default_;
-		reshade::vulkan::convert_image_usage_flags_to_usage(pCreateInfo->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, proxy_desc.usage);
-		proxy_desc.usage |= reshade::api::resource_usage::copy_source;
-
-		reshade::api::resource_desc srgb_desc = proxy_desc;
-		srgb_desc.texture.format = reshade::api::format_to_default_typed(proxy_desc.texture.format, 1);
-		srgb_desc.usage = reshade::api::resource_usage::copy_source | reshade::api::resource_usage::copy_dest;
-
-		swapchain_impl->_proxy_images.reserve(num_images);
-		swapchain_impl->_proxy_srgb_images.reserve(num_images);
-		swapchain_impl->_proxy_srgb_images_initialized.reserve(num_images);
-		for (uint32_t i = 0; i < num_images; ++i)
-		{
-			reshade::api::resource image, srgb_image;
-			if (!device_impl->create_resource(proxy_desc, nullptr, reshade::api::resource_usage::undefined, &image) ||
-				!device_impl->create_resource(srgb_desc, nullptr, reshade::api::resource_usage::undefined, &srgb_image))
-			{
-				reshade::log::message(reshade::log::level::error, "Failed to create a Vulkan proxy swapchain image.");
-				device_impl->destroy_resource(image);
-				device_impl->destroy_resource(srgb_image);
-				destroy_proxy_images(device_impl, swapchain_impl);
-				break;
-			}
-			swapchain_impl->_proxy_images.push_back(image);
-			swapchain_impl->_proxy_srgb_images.push_back(srgb_image);
-			swapchain_impl->_proxy_srgb_images_initialized.push_back(false);
-		}
-	}
+		reshade::vulkan::create_proxy_images(device_impl, swapchain_impl, *pCreateInfo);
 
 #if RESHADE_ADDON
 	swapchain_impl->set_private_data(reshade::api::wsi::surface_kind_guid, static_cast<uint64_t>(surface_info.kind));
@@ -497,27 +403,8 @@ void     VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapch
 	reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *const swapchain_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(swapchain);
 	if (swapchain_impl != nullptr)
 	{
-		if (!swapchain_impl->_runtime_destroyed)
-		{
-			reshade::reset_effect_runtime(swapchain_impl);
-
-		#if RESHADE_ADDON
-			reshade::invoke_addon_event<reshade::addon_event::destroy_swapchain>(swapchain_impl, false);
-		#endif
-			reshade::destroy_effect_runtime(swapchain_impl);
-			swapchain_impl->_runtime_destroyed = true;
-		}
-
-		destroy_proxy_images(device_impl, swapchain_impl);
-
-		for (const VkImage image : swapchain_impl->_back_buffers)
-		{
-#if RESHADE_ADDON
-			destroy_default_view(device_impl, image);
-#endif
-
-			device_impl->unregister_object<VK_OBJECT_TYPE_IMAGE>(image);
-		}
+		retire_swapchain(device_impl, swapchain_impl);
+		reshade::vulkan::destroy_proxy_images(device_impl, swapchain_impl);
 	}
 
 	device_impl->unregister_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, false>(swapchain);
@@ -552,13 +439,6 @@ VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swap
 
 	return trampoline(device, swapchain, pSwapchainImageCount, pSwapchainImages);
 }
-
-#if defined(__linux__)
-extern "C" __attribute__((visibility("default"))) uint32_t ReShadePresentEventFlushWaits()
-{
-	return 1;
-}
-#endif
 
 VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
@@ -595,34 +475,7 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 		swapchain_impl->_swap_index = pPresentInfo->pImageIndices[i];
 
 		if (!swapchain_impl->_proxy_images.empty())
-		{
-			const uint32_t image_index = pPresentInfo->pImageIndices[i];
-			if (image_index >= swapchain_impl->_proxy_images.size() || image_index >= swapchain_impl->_proxy_srgb_images.size() || device_impl->_primary_graphics_queue == nullptr)
-			{
-				reshade::log::message(reshade::log::level::error, "Cannot copy a Vulkan proxy swapchain image for presentation.");
-			}
-			else if (auto *const command_list = device_impl->_primary_graphics_queue->get_immediate_command_list())
-			{
-				const reshade::api::resource source = swapchain_impl->_proxy_images[image_index];
-				const reshade::api::resource srgb_source = swapchain_impl->_proxy_srgb_images[image_index];
-				const reshade::api::resource destination = swapchain_impl->get_back_buffer(image_index);
-				command_list->barrier(source, reshade::api::resource_usage::present, reshade::api::resource_usage::copy_source);
-				command_list->barrier(srgb_source,
-					swapchain_impl->_proxy_srgb_images_initialized[image_index] ? reshade::api::resource_usage::copy_dest : reshade::api::resource_usage::undefined,
-					reshade::api::resource_usage::copy_dest);
-				command_list->copy_texture_region(source, 0, nullptr, srgb_source, 0, nullptr, reshade::api::filter_mode::min_mag_mip_point);
-				// The full-extent blit overwrites the image, so its previous contents and layout are irrelevant.
-				command_list->barrier(destination, reshade::api::resource_usage::undefined, reshade::api::resource_usage::copy_dest);
-
-				const reshade::api::subresource_box destination_box = { 0, 0, 0, swapchain_impl->_create_info.imageExtent.width, swapchain_impl->_create_info.imageExtent.height, 1 };
-				command_list->barrier(srgb_source, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::copy_source);
-				command_list->copy_texture_region(srgb_source, 0, nullptr, destination, 0, &destination_box, reshade::api::filter_mode::min_mag_mip_linear);
-				command_list->barrier(source, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::present);
-				command_list->barrier(srgb_source, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest);
-				command_list->barrier(destination, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::present);
-				swapchain_impl->_proxy_srgb_images_initialized[image_index] = true;
-			}
-		}
+			reshade::vulkan::copy_proxy_image(device_impl, swapchain_impl);
 
 #if RESHADE_ADDON
 #if VK_KHR_display_swapchain
@@ -757,8 +610,11 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 	{
 		for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i)
 		{
-			if (reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *const swapchain_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(pPresentInfo->pSwapchains[i]); swapchain_impl != nullptr && !swapchain_impl->_retired)
-				reshade::invoke_addon_event<reshade::addon_event::finish_present>(queue_impl, swapchain_impl);
+			const auto swapchain_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(pPresentInfo->pSwapchains[i]);
+			if (swapchain_impl == nullptr || swapchain_impl->_retired)
+				continue;
+
+			reshade::invoke_addon_event<reshade::addon_event::finish_present>(queue_impl, swapchain_impl);
 		}
 	}
 #endif

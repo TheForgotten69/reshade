@@ -59,7 +59,7 @@ using vulkan_wsi_kind = reshade::api::wsi::surface_kind;
 struct vulkan_surface
 {
 	vulkan_wsi_kind kind = vulkan_wsi_kind::unknown;
-	void *window = nullptr;
+	HWND window = nullptr;
 	void *display = nullptr;
 };
 

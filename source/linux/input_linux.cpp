@@ -70,6 +70,9 @@ reshade::input::~input()
 
 void reshade::input::register_surface(window_handle window, wsi_kind kind, void *display, uintptr_t vulkan_surface, unsigned int width, unsigned int height)
 {
+	if (kind == wsi_kind::unknown)
+		return;
+
 	const std::lock_guard<std::mutex> lock(s_windows_mutex);
 	registered_window &info = s_windows[window];
 	info.kind = kind;

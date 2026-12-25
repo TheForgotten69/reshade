@@ -9,7 +9,6 @@
 #include "hook_manager.hpp"
 #endif
 #include "lockfree_linear_map.hpp"
-#include "process_environment.hpp"
 #include <cstring> // std::strcmp
 
 extern lockfree_linear_map<void *, vulkan_instance, 16> g_vulkan_instances;
@@ -107,10 +106,6 @@ PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *p
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdPushDescriptorSet2, KHR);
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdBindDescriptorSets2, );
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdBindDescriptorSets2, KHR);
-#endif
-#if RESHADE_ADDON
-#endif
-#if RESHADE_ADDON >= 2
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthTestEnable, );
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthTestEnable, EXT);
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetScissorWithCount, );
@@ -397,7 +392,6 @@ PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const c
 #if VK_KHR_xlib_surface
 	RESHADE_VULKAN_HOOK_PROC(CreateXlibSurfaceKHR);
 #endif
-
 	RESHADE_VULKAN_HOOK_PROC(DestroySurfaceKHR);
 
 #if VK_EXT_tooling_info
@@ -418,14 +412,11 @@ PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const c
 	return trampoline(instance, pName);
 }
 
-#if defined(__linux__)
 enum VkNegotiateLayerStructType
 {
 	LAYER_NEGOTIATE_UNINTIALIZED = 0,
 	LAYER_NEGOTIATE_INTERFACE_STRUCT = 1,
 };
-
-constexpr uint32_t loader_layer_interface_version = 2;
 
 struct VkNegotiateLayerInterface
 {
@@ -437,18 +428,20 @@ struct VkNegotiateLayerInterface
 	PFN_vkGetInstanceProcAddr pfnGetPhysicalDeviceProcAddr;
 };
 
-extern "C" __attribute__((visibility("default"))) VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pVersionStruct)
+extern "C"
+#ifdef __GNUC__
+__attribute__((visibility("default")))
+#endif
+VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pVersionStruct)
 {
 	if (pVersionStruct == nullptr ||
-		pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT ||
-		pVersionStruct->loaderLayerInterfaceVersion < loader_layer_interface_version)
+		pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT)
 		return VK_ERROR_INITIALIZATION_FAILED;
 
-	pVersionStruct->loaderLayerInterfaceVersion = loader_layer_interface_version;
+	pVersionStruct->loaderLayerInterfaceVersion = 2; // Version 2 added 'vkNegotiateLoaderLayerInterfaceVersion'
 	pVersionStruct->pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
 	pVersionStruct->pfnGetDeviceProcAddr = vkGetDeviceProcAddr;
 	pVersionStruct->pfnGetPhysicalDeviceProcAddr = nullptr;
 
 	return VK_SUCCESS;
 }
-#endif

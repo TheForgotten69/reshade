@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "reshade_api_wsi.hpp"
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -127,7 +128,7 @@ namespace reshade
 		static std::shared_ptr<input> register_window(window_handle window);
 		bool try_acquire_primary_handler();
 		void release_primary_handler();
-		enum class wsi_kind { wayland, xcb, xlib };
+		using wsi_kind = api::wsi::surface_kind;
 		static void register_surface(window_handle window, wsi_kind kind, void *display, uintptr_t vulkan_surface, unsigned int width, unsigned int height);
 		static void unregister_surface(window_handle window, uintptr_t vulkan_surface);
 

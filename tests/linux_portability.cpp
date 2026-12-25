@@ -895,12 +895,6 @@ static void test_swapchain_override_rules()
 	assert(reshade::vulkan::surface_format_supported(formats, 2, VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT));
 	assert(!reshade::vulkan::surface_format_supported(formats, 2, VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR));
 	assert(!reshade::vulkan::surface_format_supported(nullptr, 0, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR));
-
-	// A mutable swap chain keeps its flag while the new format is still in the view format list (sRGB sibling), and drops list and flag together otherwise.
-	const VkFormat list[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
-	assert(reshade::vulkan::view_format_list_contains(list, 2, VK_FORMAT_B8G8R8A8_SRGB));
-	assert(!reshade::vulkan::view_format_list_contains(list, 2, VK_FORMAT_R16G16B16A16_SFLOAT));
-	assert(!reshade::vulkan::view_format_list_contains(nullptr, 0, VK_FORMAT_B8G8R8A8_SRGB));
 }
 
 int main()

@@ -438,6 +438,12 @@
     <ClCompile Include="source\vulkan\vulkan_impl_type_convert.cpp">
       <Filter>api\vulkan</Filter>
     </ClCompile>
+    <ClCompile Include="source\vulkan\vulkan_interop.cpp">
+      <Filter>api\vulkan</Filter>
+    </ClCompile>
+    <ClCompile Include="source\vulkan\vulkan_swapchain_override.cpp">
+      <Filter>api\vulkan</Filter>
+    </ClCompile>
     <ClCompile Include="source\windows\dinput.cpp">
       <Filter>hooks\windows</Filter>
     </ClCompile>
@@ -771,6 +777,15 @@
       <Filter>api\vulkan</Filter>
     </ClInclude>
     <ClInclude Include="source\vulkan\vulkan_impl_type_convert.hpp">
+      <Filter>api\vulkan</Filter>
+    </ClInclude>
+    <ClInclude Include="source\vulkan\vulkan_application_state.hpp">
+      <Filter>api\vulkan</Filter>
+    </ClInclude>
+    <ClInclude Include="source\vulkan\vulkan_interop.hpp">
+      <Filter>api\vulkan</Filter>
+    </ClInclude>
+    <ClInclude Include="source\vulkan\vulkan_swapchain_override.hpp">
       <Filter>api\vulkan</Filter>
     </ClInclude>
   </ItemGroup>

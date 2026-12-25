@@ -667,6 +667,8 @@
     </ClCompile>
     <ClCompile Include="source\vulkan\vulkan_impl_swapchain.cpp" />
     <ClCompile Include="source\vulkan\vulkan_impl_type_convert.cpp" />
+    <ClCompile Include="source\vulkan\vulkan_interop.cpp" />
+    <ClCompile Include="source\vulkan\vulkan_swapchain_override.cpp" />
     <ClCompile Include="source\windows\dinput.cpp" />
     <ClCompile Include="source\windows\dinput8.cpp" />
     <ClCompile Include="source\windows\user32.cpp" />
@@ -784,6 +786,9 @@
     <ClInclude Include="source\vulkan\vulkan_impl_device.hpp" />
     <ClInclude Include="source\vulkan\vulkan_impl_swapchain.hpp" />
     <ClInclude Include="source\vulkan\vulkan_impl_type_convert.hpp" />
+    <ClInclude Include="source\vulkan\vulkan_application_state.hpp" />
+    <ClInclude Include="source\vulkan\vulkan_interop.hpp" />
+    <ClInclude Include="source\vulkan\vulkan_swapchain_override.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="res\resource.rc" />
