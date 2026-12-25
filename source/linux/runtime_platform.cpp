@@ -1,4 +1,5 @@
 #include "dll_resources.hpp"
+#include "effect_parser.hpp"
 #include "resources_linux.hpp"
 #include "runtime.hpp"
 #include "version.h"
@@ -14,14 +15,12 @@ extern "C"
 	const char *ReShadeVersion = VERSION_STRING_PRODUCT;
 }
 
-thread_local bool g_in_dxgi_runtime = false;
-
-unsigned int reshade::runtime::s_latest_version[3] = {};
-
-void reshade::runtime::check_for_update()
+// DXBC is only used by D3D
+void reshadefx::parser::set_codegen_dxbc(unsigned int, bool, int)
 {
 }
 
+#if RESHADE_GUI
 bool reshade::runtime::init_gui_vr()
 {
 	return false;
@@ -34,6 +33,7 @@ void reshade::runtime::deinit_gui_vr()
 void reshade::runtime::draw_gui_vr()
 {
 }
+#endif
 
 reshade::resources::data_resource reshade::resources::load_data_resource(unsigned short id)
 {

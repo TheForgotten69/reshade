@@ -1,6 +1,7 @@
 #include "input.hpp"
 #include "dll_log.hpp"
 #include "key_translation.hpp"
+#include "platform_utils.hpp"
 #include "wayland_input.hpp"
 #include "window_registry.hpp"
 #include "x11_input.hpp"
@@ -16,7 +17,7 @@ namespace
 	}
 }
 
-bool reshade::input::is_keyboard_layout_german()
+bool reshade::utils::is_keyboard_layout_german()
 {
 	return s_keyboard_layout_german;
 }
@@ -101,10 +102,6 @@ void reshade::input::set_clipboard_text(void *user_data, const char *text)
 		self->_backend->set_clipboard_text(text);
 }
 
-void reshade::input::register_window_with_raw_input(window_handle, bool, bool)
-{
-}
-
 void reshade::input::next_frame()
 {
 	const std::unique_lock<std::recursive_mutex> lock(_mutex);
@@ -155,13 +152,4 @@ void reshade::input::block_mouse_cursor_warping(bool enable)
 	_block_cursor_warping = enable;
 	if (_backend != nullptr)
 		_backend->set_overlay_active(enable);
-}
-
-std::shared_ptr<reshade::input_gamepad> reshade::input_gamepad::load()
-{
-	return {};
-}
-
-void reshade::input_gamepad::next_frame()
-{
 }

@@ -58,7 +58,7 @@ void reshade::opengl::device_context_impl::wait_idle() const
 bool reshade::opengl::device_context_impl::wait(api::fence fence, uint64_t value)
 {
 #if GL_EXT_semaphore
-	if ((fence.handle >> 40) == 0xFFFFFFFF)
+	if ((fence.handle >> 40) == 0xFFFFFF)
 	{
 		if (!gl.EXT_semaphore)
 			return false;
@@ -85,7 +85,7 @@ bool reshade::opengl::device_context_impl::wait(api::fence fence, uint64_t value
 bool reshade::opengl::device_context_impl::signal(api::fence fence, uint64_t value)
 {
 #if GL_EXT_semaphore
-	if ((fence.handle >> 40) == 0xFFFFFFFF)
+	if ((fence.handle >> 40) == 0xFFFFFF)
 	{
 		if (!gl.EXT_semaphore)
 			return false;
@@ -101,6 +101,8 @@ bool reshade::opengl::device_context_impl::signal(api::fence fence, uint64_t val
 	const auto impl = reinterpret_cast<fence_impl *>(fence.handle);
 	if (value < impl->current_value)
 		return false;
+	// Sync objects are looked up via the fence value, so this only works if each signal increments the value by one
+	assert(value == impl->current_value + 1);
 	impl->current_value = value;
 
 	GLsync &sync_object = impl->sync_objects[value % std::size(impl->sync_objects)];

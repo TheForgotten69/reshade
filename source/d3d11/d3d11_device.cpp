@@ -11,7 +11,9 @@
 #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
 #include "com_utils.hpp"
 #include "hook_manager.hpp"
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 #include <intrin.h> // _ReturnAddress
 
 using reshade::d3d11::to_handle;
@@ -165,10 +167,9 @@ HRESULT STDMETHODCALLTYPE D3D11Device::QueryInterface(REFIID riid, void **ppvObj
 		riid == __uuidof(ID3D11On12Device1) || // {BDB64DF4-EA2F-4C70-B861-AAAB1258BB5D}
 		riid == __uuidof(ID3D11On12Device2))   // {DC90F331-4740-43FA-866E-67F12CB58223}
 	{
-		if (_d3d11on12_device != nullptr)
-			return _d3d11on12_device->QueryInterface(riid, ppvObj);
-		else
+		if (_d3d11on12_device == nullptr)
 			return E_NOINTERFACE;
+		return _d3d11on12_device->QueryInterface(riid, ppvObj);
 	}
 
 	// Unimplemented interfaces:
@@ -250,7 +251,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateBuffer(const D3D11_BUFFER_DESC *pDe
 	{
 		reshade::d3d11::convert_resource_desc(desc, internal_desc);
 		pDesc = &internal_desc;
-		pInitialData = reinterpret_cast<const D3D11_SUBRESOURCE_DATA *>(&initial_data);
+		pInitialData = reinterpret_cast<const D3D11_SUBRESOURCE_DATA *>(initial_data.data());
 	}
 #endif
 
@@ -1050,7 +1051,8 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateBlendState(const D3D11_BLEND_DESC *
 
 		if (reshade::has_addon_event<reshade::addon_event::destroy_pipeline>() &&
 			// Do not register destruction callback for default blend state, since it is only destroyed during final device release, after 'destroy_device' event has already been called
-			std::memcmp(pBlendStateDesc, &default_blend_desc, sizeof(D3D11_BLEND_DESC)) != 0)
+			// Compare the description of the created object, since the runtime ignores some fields and returns the same object for equivalent descriptions (other render targets are the same as the first when independent blending is disabled)
+			(pipeline->GetDesc(&internal_desc), std::memcmp(&internal_desc, &default_blend_desc, offsetof(D3D11_BLEND_DESC, RenderTarget[1])) != 0))
 		{
 			register_destruction_callback_d3dx(pipeline, [this, pipeline]() {
 				reshade::invoke_addon_event<reshade::addon_event::destroy_pipeline>(this, to_handle(pipeline));
@@ -1118,8 +1120,9 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateDepthStencilState(const D3D11_DEPTH
 		reshade::invoke_addon_event<reshade::addon_event::init_pipeline>(this, _global_pipeline_layout, static_cast<uint32_t>(std::size(subobjects)), subobjects, to_handle(pipeline));
 
 		if (reshade::has_addon_event<reshade::addon_event::destroy_pipeline>() &&
-			// Do not register destruction callback for default blend state, since it is only destroyed during final device release, after 'destroy_device' event has already been called
-			std::memcmp(pDepthStencilDesc, &default_depth_stencil_desc, sizeof(D3D11_DEPTH_STENCIL_DESC)) != 0)
+			// Do not register destruction callback for default depth-stencil state, since it is only destroyed during final device release, after 'destroy_device' event has already been called
+			// Compare the description of the created object, since the runtime ignores some fields and returns the same object for equivalent descriptions
+			(pipeline->GetDesc(&internal_desc), std::memcmp(&internal_desc, &default_depth_stencil_desc, sizeof(D3D11_DEPTH_STENCIL_DESC)) != 0))
 		{
 			register_destruction_callback_d3dx(pipeline, [this, pipeline]() {
 				reshade::invoke_addon_event<reshade::addon_event::destroy_pipeline>(this, to_handle(pipeline));
@@ -1190,7 +1193,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateRasterizerState(const D3D11_RASTERI
 
 		if (reshade::has_addon_event<reshade::addon_event::destroy_pipeline>() &&
 			// Do not register destruction callback for default rasterizer state, since it is only destroyed during final device release, after 'destroy_device' event has already been called
-			std::memcmp(pRasterizerDesc, &default_rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC)) != 0)
+			(pipeline->GetDesc(&internal_desc), std::memcmp(&internal_desc, &default_rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC)) != 0))
 		{
 			register_destruction_callback_d3dx(pipeline, [this, pipeline]() {
 				reshade::invoke_addon_event<reshade::addon_event::destroy_pipeline>(this, to_handle(pipeline));
@@ -1272,7 +1275,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateDeferredContext(UINT ContextFlags, 
 	const HRESULT hr = _orig->CreateDeferredContext(ContextFlags, ppDeferredContext);
 	if (SUCCEEDED(hr))
 	{
-		const auto device_context_proxy = new D3D11DeviceContext(this, *ppDeferredContext);
+		const auto device_context_proxy = D3D11DeviceContext::wrap(this, *ppDeferredContext);
 		*ppDeferredContext = device_context_proxy;
 
 #if RESHADE_VERBOSE_LOG
@@ -1293,7 +1296,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::OpenSharedResource(HANDLE hResource, REFI
 	const HRESULT hr = _orig->OpenSharedResource(hResource, ReturnedInterface, ppResource);
 	if (SUCCEEDED(hr))
 	{
-		assert(ppResource != nullptr);
+		assert(ppResource != nullptr && *ppResource != nullptr);
 
 #if RESHADE_ADDON
 		// The returned interface IID may be 'IDXGIResource', which is a different pointer than 'ID3D11Resource', so need to query it first
@@ -1451,7 +1454,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateDeferredContext1(UINT ContextFlags,
 	const HRESULT hr = static_cast<ID3D11Device1 *>(_orig)->CreateDeferredContext1(ContextFlags, ppDeferredContext);
 	if (SUCCEEDED(hr))
 	{
-		const auto device_context_proxy = new D3D11DeviceContext(this, *ppDeferredContext);
+		const auto device_context_proxy = D3D11DeviceContext::wrap(this, *ppDeferredContext);
 		*ppDeferredContext = device_context_proxy;
 
 #if RESHADE_VERBOSE_LOG
@@ -1511,7 +1514,8 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateBlendState1(const D3D11_BLEND_DESC1
 
 		if (reshade::has_addon_event<reshade::addon_event::destroy_pipeline>() &&
 			// Do not register destruction callback for default blend state, since it is only destroyed during final device release, after 'destroy_device' event has already been called
-			std::memcmp(pBlendStateDesc, &default_blend_desc, sizeof(D3D11_BLEND_DESC1)) != 0)
+			// Compare the description of the created object, since the runtime ignores some fields and returns the same object for equivalent descriptions (other render targets are the same as the first when independent blending is disabled)
+			(pipeline->GetDesc1(&internal_desc), std::memcmp(&internal_desc, &default_blend_desc, offsetof(D3D11_BLEND_DESC1, RenderTarget[1])) != 0))
 		{
 			register_destruction_callback_d3dx(pipeline, [this, pipeline]() {
 				reshade::invoke_addon_event<reshade::addon_event::destroy_pipeline>(this, to_handle(pipeline));
@@ -1572,6 +1576,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateRasterizerState1(const D3D11_RASTER
 	if (reshade::invoke_addon_event<reshade::addon_event::create_pipeline>(this, _global_pipeline_layout, static_cast<uint32_t>(std::size(subobjects)), subobjects))
 	{
 		reshade::d3d11::convert_rasterizer_desc(desc, internal_desc);
+		internal_desc.ForcedSampleCount = pRasterizerDesc->ForcedSampleCount;
 		pRasterizerDesc = &internal_desc;
 	}
 #endif
@@ -1586,7 +1591,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateRasterizerState1(const D3D11_RASTER
 
 		if (reshade::has_addon_event<reshade::addon_event::destroy_pipeline>() &&
 			// Do not register destruction callback for default rasterizer state, since it is only destroyed during final device release, after 'destroy_device' event has already been called
-			std::memcmp(pRasterizerDesc, &default_rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC1)) != 0)
+			(pipeline->GetDesc1(&internal_desc), std::memcmp(&internal_desc, &default_rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC1)) != 0))
 		{
 			register_destruction_callback_d3dx(pipeline, [this, pipeline]() {
 				reshade::invoke_addon_event<reshade::addon_event::destroy_pipeline>(this, to_handle(pipeline));
@@ -1616,7 +1621,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::OpenSharedResource1(HANDLE hResource, REF
 	const HRESULT hr = static_cast<ID3D11Device1 *>(_orig)->OpenSharedResource1(hResource, returnedInterface, ppResource);
 	if (SUCCEEDED(hr))
 	{
-		assert(ppResource != nullptr);
+		assert(ppResource != nullptr && *ppResource != nullptr);
 
 #if RESHADE_ADDON
 		// The returned interface IID may be 'IDXGIResource', which is a different pointer than 'ID3D11Resource', so need to query it first
@@ -1690,7 +1695,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::OpenSharedResourceByName(LPCWSTR lpName, 
 	const HRESULT hr = static_cast<ID3D11Device1 *>(_orig)->OpenSharedResourceByName(lpName, dwDesiredAccess, returnedInterface, ppResource);
 	if (SUCCEEDED(hr))
 	{
-		assert(ppResource != nullptr);
+		assert(ppResource != nullptr && *ppResource != nullptr);
 
 #if RESHADE_ADDON
 		// The returned interface IID may be 'IDXGIResource', which is a different pointer than 'ID3D11Resource', so need to query it first
@@ -1782,7 +1787,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateDeferredContext2(UINT ContextFlags,
 	const HRESULT hr = static_cast<ID3D11Device2 *>(_orig)->CreateDeferredContext2(ContextFlags, ppDeferredContext);
 	if (SUCCEEDED(hr))
 	{
-		const auto device_context_proxy = new D3D11DeviceContext(this, *ppDeferredContext);
+		const auto device_context_proxy = D3D11DeviceContext::wrap(this, *ppDeferredContext);
 		*ppDeferredContext = device_context_proxy;
 
 #if RESHADE_VERBOSE_LOG
@@ -1969,6 +1974,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateRasterizerState2(const D3D11_RASTER
 	if (reshade::invoke_addon_event<reshade::addon_event::create_pipeline>(this, _global_pipeline_layout, static_cast<uint32_t>(std::size(subobjects)), subobjects))
 	{
 		reshade::d3d11::convert_rasterizer_desc(desc, internal_desc);
+		internal_desc.ForcedSampleCount = pRasterizerDesc->ForcedSampleCount;
 		pRasterizerDesc = &internal_desc;
 	}
 #endif
@@ -1977,13 +1983,13 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateRasterizerState2(const D3D11_RASTER
 	if (SUCCEEDED(hr))
 	{
 #if RESHADE_ADDON
-		ID3D11RasterizerState1 *const pipeline = *ppRasterizerState;
+		ID3D11RasterizerState2 *const pipeline = *ppRasterizerState;
 
 		reshade::invoke_addon_event<reshade::addon_event::init_pipeline>(this, _global_pipeline_layout, static_cast<uint32_t>(std::size(subobjects)), subobjects, to_handle(pipeline));
 
 		if (reshade::has_addon_event<reshade::addon_event::destroy_pipeline>() &&
 			// Do not register destruction callback for default rasterizer state, since it is only destroyed during final device release, after 'destroy_device' event has already been called
-			std::memcmp(pRasterizerDesc, &default_rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC2)) != 0)
+			(pipeline->GetDesc2(&internal_desc), std::memcmp(&internal_desc, &default_rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC2)) != 0))
 		{
 			register_destruction_callback_d3dx(pipeline, [this, pipeline]() {
 				reshade::invoke_addon_event<reshade::addon_event::destroy_pipeline>(this, to_handle(pipeline));
@@ -2165,7 +2171,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device::CreateDeferredContext3(UINT ContextFlags,
 	const HRESULT hr = static_cast<ID3D11Device3 *>(_orig)->CreateDeferredContext3(ContextFlags, ppDeferredContext);
 	if (SUCCEEDED(hr))
 	{
-		const auto device_context_proxy = new D3D11DeviceContext(this, *ppDeferredContext);
+		const auto device_context_proxy = D3D11DeviceContext::wrap(this, *ppDeferredContext);
 		*ppDeferredContext = device_context_proxy;
 
 #if RESHADE_VERBOSE_LOG

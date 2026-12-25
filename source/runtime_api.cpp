@@ -4,57 +4,127 @@
  */
 
 #include "runtime.hpp"
-#include "runtime_internal.hpp"
+#include "runtime_effect.hpp"
 #include "ini_file.hpp"
 #include "addon_manager.hpp"
-#include "input.hpp"
-#include <algorithm> // std::all_of, std::find, std::find_if, std::for_each, std::remove_if
+#include <cassert>
+#include <algorithm> // std::all_of, std::copy_n, std::find, std::find_if, std::for_each, std::remove_if
 
 extern bool resolve_path(std::filesystem::path &path, std::error_code &ec, const std::filesystem::path &base = g_reshade_base_path);
 extern bool resolve_preset_path(std::filesystem::path &path, std::error_code &ec);
 
 bool reshade::runtime::is_key_down(uint32_t keycode) const
 {
-	return _input != nullptr && _input->is_key_down(keycode);
+	assert(keycode < std::size(_keys));
+	return keycode < std::size(_keys) && (_keys[keycode] & 0x80) == 0x80;
 }
 bool reshade::runtime::is_key_pressed(uint32_t keycode) const
 {
-	return _input != nullptr && _input->is_key_pressed(keycode);
+	assert(keycode < std::size(_keys));
+	return keycode > 0 && keycode < std::size(_keys) && (_keys[keycode] & 0x88) == 0x88 && !is_key_repeated(keycode);
+}
+bool reshade::runtime::is_key_pressed(uint32_t keycode, bool ctrl, bool shift, bool alt) const
+{
+	if (keycode == 0)
+		return false;
+
+	const bool key_down = is_key_pressed(keycode), ctrl_down = is_key_down(0x11), shift_down = is_key_down(0x10), alt_down = is_key_down(0x12);
+	if (_force_shortcut_modifiers) // Modifier state is required to match
+		return key_down && (ctrl == ctrl_down && shift == shift_down && alt == alt_down);
+	else // Modifier state is optional and only has to match when down
+		return key_down && (!ctrl || ctrl_down) && (!shift || shift_down) && (!alt || alt_down);
 }
 bool reshade::runtime::is_key_released(uint32_t keycode) const
 {
-	return _input != nullptr && _input->is_key_released(keycode);
+	assert(keycode < std::size(_keys));
+	return keycode > 0 && keycode < std::size(_keys) && (_keys[keycode] & 0x88) == 0x08;
 }
-bool reshade::runtime::is_mouse_button_down(uint32_t button) const
+bool reshade::runtime::is_key_repeated(uint32_t keycode) const
 {
-	return _input != nullptr && _input->is_mouse_button_down(button);
-}
-bool reshade::runtime::is_mouse_button_pressed(uint32_t button) const
-{
-	return _input != nullptr && _input->is_mouse_button_pressed(button);
-}
-bool reshade::runtime::is_mouse_button_released(uint32_t button) const
-{
-	return _input != nullptr && _input->is_mouse_button_released(button);
+	assert(keycode < std::size(_keys));
+	return keycode < std::size(_keys) && (_last_keys[keycode] & 0x80) == 0x80 && (_keys[keycode] & 0x80) == 0x80;
 }
 
 uint32_t reshade::runtime::last_key_pressed() const
 {
-	return _input != nullptr ? _input->last_key_pressed() : 0u;
+	for (uint32_t i = 0x04; i < std::size(_keys); i++)
+		if (is_key_pressed(i))
+			return i;
+	return 0;
 }
 uint32_t reshade::runtime::last_key_released() const
 {
-	return _input != nullptr ? _input->last_key_released() : 0u;
+	for (uint32_t i = 0x04; i < std::size(_keys); i++)
+		if (is_key_released(i))
+			return i;
+	return 0;
+}
+
+static uint32_t mouse_button_to_keycode(uint32_t button)
+{
+	assert(button < 5);
+	// Mouse buttons map to virtual key codes 0x01 (left), 0x02 (right), 0x04 (middle), 0x05 (X1) and 0x06 (X2), skipping 0x03 (VK_CANCEL)
+	return 0x01 + button + (button < 2 ? 0 : 1);
+}
+
+bool reshade::runtime::is_mouse_button_down(uint32_t button) const
+{
+	return is_key_down(mouse_button_to_keycode(button));
+}
+bool reshade::runtime::is_mouse_button_pressed(uint32_t button) const
+{
+	return is_key_pressed(mouse_button_to_keycode(button));
+}
+bool reshade::runtime::is_mouse_button_released(uint32_t button) const
+{
+	return is_key_released(mouse_button_to_keycode(button));
 }
 
 void reshade::runtime::get_mouse_cursor_position(uint32_t *out_x, uint32_t *out_y, int16_t *out_wheel_delta) const
 {
 	if (out_x != nullptr)
-		*out_x = (_input != nullptr) ? _input->mouse_position_x() : 0;
+		*out_x = _mouse_position[0];
 	if (out_y != nullptr)
-		*out_y = (_input != nullptr) ? _input->mouse_position_y() : 0;
+		*out_y = _mouse_position[1];
 	if (out_wheel_delta != nullptr)
-		*out_wheel_delta = (_input != nullptr) ? _input->mouse_wheel_delta() : 0;
+		*out_wheel_delta = _mouse_wheel_delta;
+}
+
+void reshade::runtime::set_key_down(uint32_t keycode, unsigned int time)
+{
+	assert(keycode < std::size(_keys));
+	// Remember whether the key down event was blocked, so that the matching key up event can be blocked too (and is passed on otherwise, so that the key does not get stuck for the application)
+	_keys[keycode] = _block_keyboard ? 0x8C : 0x88;
+	_keys_time[keycode] = time;
+}
+void reshade::runtime::set_key_up(uint32_t keycode, unsigned int time)
+{
+	assert(keycode < std::size(_keys));
+	_keys[keycode] = 0x08;
+	_keys_time[keycode] = time;
+}
+void reshade::runtime::add_text_input(wchar_t c)
+{
+	_text_input += c;
+}
+
+void reshade::runtime::set_mouse_button_down(uint32_t button)
+{
+	_keys[mouse_button_to_keycode(button)] = 0x88;
+}
+void reshade::runtime::set_mouse_button_up(uint32_t button)
+{
+	_keys[mouse_button_to_keycode(button)] = 0x08;
+}
+
+void reshade::runtime::set_mouse_cursor_position(uint32_t x, uint32_t y)
+{
+	_mouse_position[0] = x;
+	_mouse_position[1] = y;
+}
+void reshade::runtime::add_mouse_wheel_delta(int16_t delta)
+{
+	_mouse_wheel_delta += delta;
 }
 
 void reshade::runtime::block_input_next_frame()
@@ -219,7 +289,7 @@ bool reshade::runtime::get_annotation_bool_from_uniform_variable(api::effect_uni
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -240,7 +310,7 @@ bool reshade::runtime::get_annotation_float_from_uniform_variable(api::effect_un
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -261,7 +331,7 @@ bool reshade::runtime::get_annotation_int_from_uniform_variable(api::effect_unif
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -282,7 +352,7 @@ bool reshade::runtime::get_annotation_uint_from_uniform_variable(api::effect_uni
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -303,7 +373,7 @@ bool reshade::runtime::get_annotation_string_from_uniform_variable(api::effect_u
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			const std::string_view annotation = variable.annotation_as_string(name);
@@ -519,7 +589,7 @@ bool reshade::runtime::get_annotation_bool_from_texture_variable(api::effect_tex
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -540,7 +610,7 @@ bool reshade::runtime::get_annotation_float_from_texture_variable(api::effect_te
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -561,7 +631,7 @@ bool reshade::runtime::get_annotation_int_from_texture_variable(api::effect_text
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -582,7 +652,7 @@ bool reshade::runtime::get_annotation_uint_from_texture_variable(api::effect_tex
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -603,7 +673,7 @@ bool reshade::runtime::get_annotation_string_from_texture_variable(api::effect_t
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(variable.annotations.cbegin(), variable.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != variable.annotations.cend())
 		{
 			const std::string_view annotation = variable.annotation_as_string(name);
@@ -678,15 +748,15 @@ bool reshade::runtime::is_texture_semantic_in_use(const char *semantic) const
 			continue;
 		for (size_t permutation_index = 0; permutation_index < tech.permutations.size() && permutation_index < effect_data.permutations.size(); ++permutation_index)
 		{
-			const reshadefx::effect_module &module = effect_data.permutations[permutation_index].module;
+			const reshadefx::effect::effect_module &module = effect_data.permutations[permutation_index].module;
 			for (const technique::pass &pass : tech.permutations[permutation_index].passes)
 			{
-				for (const reshadefx::texture_binding &binding : pass.texture_bindings)
+				for (const reshadefx::effect::texture_binding &binding : pass.texture_bindings)
 				{
 					if (binding.index >= module.samplers.size())
 						continue;
 					const std::string &texture_name = module.samplers[binding.index].texture_name;
-					for (const reshadefx::texture &texture : module.textures)
+					for (const reshadefx::effect::texture &texture : module.textures)
 						if ((texture.unique_name == texture_name || texture.name == texture_name) && texture.semantic == semantic)
 							return true;
 				}
@@ -720,10 +790,10 @@ void reshade::runtime::update_texture_bindings(const char *semantic, api::resour
 		if (!effect_data.compiled)
 			continue;
 
-		num_bindings += effect_data.permutations[0].texture_semantic_to_binding.size();
+		// Count bindings of every permutation, since not all permutations may have been created and they may differ in the number of bindings
+		for (size_t permutation_index = 0; permutation_index < _effect_permutations.size() && permutation_index < effect_data.permutations.size(); ++permutation_index)
+			num_bindings += effect_data.permutations[permutation_index].texture_semantic_to_binding.size();
 	}
-
-	num_bindings *= _effect_permutations.size();
 
 	std::vector<api::descriptor_table_update> descriptor_writes;
 	descriptor_writes.reserve(num_bindings);
@@ -872,7 +942,7 @@ bool reshade::runtime::get_annotation_bool_from_technique(api::effect_technique 
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(tech.annotations.cbegin(), tech.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != tech.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -893,7 +963,7 @@ bool reshade::runtime::get_annotation_float_from_technique(api::effect_technique
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(tech.annotations.cbegin(), tech.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != tech.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -914,7 +984,7 @@ bool reshade::runtime::get_annotation_int_from_technique(api::effect_technique h
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(tech.annotations.cbegin(), tech.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != tech.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -935,7 +1005,7 @@ bool reshade::runtime::get_annotation_uint_from_technique(api::effect_technique 
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(tech.annotations.cbegin(), tech.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != tech.annotations.cend())
 		{
 			for (size_t i = 0; i < count; ++i)
@@ -956,7 +1026,7 @@ bool reshade::runtime::get_annotation_string_from_technique(api::effect_techniqu
 		const std::string_view name(name_in);
 
 		if (const auto it = std::find_if(tech.annotations.cbegin(), tech.annotations.cend(),
-				[&](const reshadefx::annotation &annotation) { return annotation.name == name; });
+				[&](const reshadefx::effect::annotation &annotation) { return annotation.name == name; });
 			it != tech.annotations.cend())
 		{
 			const std::string_view annotation = tech.annotation_as_string(name);
@@ -1076,16 +1146,14 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 				}
 			};
 
-		if (const auto effect_definitions_it = _preset_preprocessor_definitions.find(effect_name);
-			scope_mask == EFFECT_SCOPE_FLAG && effect_definitions_it != _preset_preprocessor_definitions.end())
+		if (scope_mask == EFFECT_SCOPE_FLAG)
 		{
-			update_definition(effect_definitions_it->second, EFFECT_SCOPE_FLAG);
+			update_definition(_preset_preprocessor_definitions[effect_name], EFFECT_SCOPE_FLAG);
 		}
 		else
-		if (const auto preset_definitions_it = _preset_preprocessor_definitions.find({});
-			scope_mask == PRESET_SCOPE_FLAG && preset_definitions_it != _preset_preprocessor_definitions.end())
+		if (scope_mask == PRESET_SCOPE_FLAG)
 		{
-			update_definition(preset_definitions_it->second, PRESET_SCOPE_FLAG);
+			update_definition(_preset_preprocessor_definitions[{}], PRESET_SCOPE_FLAG);
 		}
 		else
 		if (scope_mask == GLOBAL_SCOPE_FLAG)
@@ -1097,13 +1165,21 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			std::vector<std::pair<std::string, std::string>> *definition_scope = nullptr;
 			std::vector<std::pair<std::string, std::string>>::iterator definition_it;
 
-			if (get_preprocessor_definition(effect_name, name, scope_mask, definition_scope, definition_it) &&
-				definition_scope != &_global_preprocessor_definitions && (effect_name.empty() || definition_scope != &_preset_preprocessor_definitions[{}]))
-				definition_it->second = value;
-			else
-				_preset_preprocessor_definitions[effect_name].emplace_back(name, value);
+			std::vector<std::pair<std::string, std::string>> &preset_definitions = _preset_preprocessor_definitions[{}];
 
-			scope_mask_updated = PRESET_SCOPE_FLAG;
+			if (get_preprocessor_definition(effect_name, name, scope_mask, definition_scope, definition_it) &&
+				definition_scope != &_global_preprocessor_definitions && (effect_name.empty() || definition_scope != &preset_definitions))
+			{
+				definition_it->second = value;
+				// Save the scope the definition was found in
+				scope_mask_updated = definition_scope == &preset_definitions ? PRESET_SCOPE_FLAG : EFFECT_SCOPE_FLAG;
+			}
+			else
+			{
+				_preset_preprocessor_definitions[effect_name].emplace_back(name, value);
+				// Definitions without an effect name are stored in the preset scope (which shares the empty key with the effect scope)
+				scope_mask_updated = effect_name.empty() ? PRESET_SCOPE_FLAG : EFFECT_SCOPE_FLAG;
+			}
 		}
 	}
 
@@ -1303,7 +1379,7 @@ void reshade::runtime::render_technique(api::effect_technique handle, api::comma
 
 		// Ensure dimensions and format of the effect color resource matches that of the input back buffer resource (so that the copy to the effect color resource succeeds)
 		// Never perform an immediate reload here, as the list of techniques must not be modified in case this was called from within 'enumerate_techniques'!
-		permutation_index = add_effect_permutation(back_buffer_desc.texture.width, back_buffer_desc.texture.height, color_format, _effect_permutations[0].stencil_format, api::color_space::unknown);
+		permutation_index = add_effect_permutation(back_buffer_desc.texture.width, back_buffer_desc.texture.height, color_format, api::color_space::unknown);
 		if (permutation_index == std::numeric_limits<size_t>::max())
 			return;
 	}

@@ -15,18 +15,18 @@
 extern lockfree_linear_map<void *, vulkan_instance, 16> g_vulkan_instances;
 extern lockfree_linear_map<void *, reshade::vulkan::device_impl *, 8> g_vulkan_devices;
 
-#define RESHADE_VULKAN_HOOK_PROC(name) \
-	if (0 == std::strcmp(name_without_prefix, #name)) \
-		return reinterpret_cast<PFN_vkVoidFunction>(vk##name)
-#define RESHADE_VULKAN_HOOK_PROC_OPTIONAL(name, suffix) \
-	if (0 == std::strcmp(name_without_prefix, #name #suffix) && g_vulkan_devices.at(dispatch_key_from_handle(device))->_dispatch_table.name != nullptr) \
-		return reinterpret_cast<PFN_vkVoidFunction>(vk##name);
-
 PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *pName)
 {
 	if (pName == nullptr || pName[0] != 'v' || pName[1] != 'k')
 		return nullptr;
 	const char *name_without_prefix = pName + 2;
+
+#define RESHADE_VULKAN_HOOK_PROC(name) \
+	if (0 == std::strcmp(name_without_prefix, #name)) \
+		return reinterpret_cast<PFN_vkVoidFunction>(vk##name)
+#define RESHADE_VULKAN_HOOK_PROC_OPTIONAL(name, suffix) \
+	if (0 == std::strcmp(name_without_prefix, #name #suffix) && g_vulkan_devices.at(dispatch_key_from_handle(device))->_dispatch_table.name != nullptr) \
+		return reinterpret_cast<PFN_vkVoidFunction>(vk##name)
 
 	// The Vulkan loader gets the 'vkDestroyDevice' function from the device dispatch table
 	RESHADE_VULKAN_HOOK_PROC(DestroyDevice);
@@ -232,17 +232,19 @@ PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *p
 #endif
 #endif
 
-#if VK_KHR_swapchain
 	RESHADE_VULKAN_HOOK_PROC(CreateSwapchainKHR);
 	RESHADE_VULKAN_HOOK_PROC(DestroySwapchainKHR);
 	RESHADE_VULKAN_HOOK_PROC(GetSwapchainImagesKHR);
 	RESHADE_VULKAN_HOOK_PROC(QueuePresentKHR);
-#endif
 
 #if RESHADE_ADDON
 #if VK_KHR_dynamic_rendering
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdBeginRendering, KHR);
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdEndRendering, KHR);
+#endif
+
+#if VK_KHR_maintenance10
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdEndRendering2KHR, );
 #endif
 #endif
 
@@ -396,9 +398,7 @@ PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const c
 	RESHADE_VULKAN_HOOK_PROC(CreateXlibSurfaceKHR);
 #endif
 
-#if VK_KHR_surface
 	RESHADE_VULKAN_HOOK_PROC(DestroySurfaceKHR);
-#endif
 
 #if VK_EXT_tooling_info
 	RESHADE_VULKAN_HOOK_PROC(GetPhysicalDeviceToolPropertiesEXT);

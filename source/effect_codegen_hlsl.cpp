@@ -26,6 +26,17 @@ inline uint32_t align_up(uint32_t size, uint32_t alignment, uint32_t elements)
 	return ((size + alignment) & ~alignment) * (elements - 1) + size;
 }
 
+inline void increase_indentation_level(std::string &block)
+{
+	if (block.empty())
+		return;
+
+	for (size_t pos = 0; (pos = block.find("\n\t", pos)) != std::string::npos; pos += 3)
+		block.replace(pos, 2, "\n\t\t");
+
+	block.insert(block.begin(), '\t');
+}
+
 class codegen_hlsl : public codegen
 {
 public:
@@ -62,13 +73,12 @@ protected:
 	std::unordered_map<id, std::string> _blocks;
 	std::string _cbuffer_block;
 	std::string _current_location;
-	std::string _current_function_declaration;
 
+	uint32_t _spec_constant_id = 0;
+	uint32_t _texture_semantic_index = 0;
 	std::string _remapped_semantics[15];
 	std::vector<std::tuple<type, constant, id>> _constant_lookup;
-	std::vector<sampler_binding> _sampler_lookup;
-
-	unsigned int _texture_semantic_index = 0;
+	std::vector<effect::sampler_binding> _sampler_lookup;
 
 	void optimize_bindings() override
 	{
@@ -77,8 +87,8 @@ protected:
 		if (_shader_model < 40)
 			return;
 
-		for (technique &tech : _module.techniques)
-			for (pass &pass : tech.passes)
+		for (effect::technique &tech : _module.techniques)
+			for (effect::pass &pass : tech.passes)
 				pass.sampler_bindings.assign(_sampler_lookup.begin(), _sampler_lookup.end());
 	}
 
@@ -266,53 +276,6 @@ protected:
 					IMPLEMENT_INTRINSIC_FALLBACK_FIRSTBITHIGH(4) "\n";
 		}
 
-		if (_uniforms_to_spec_constants)
-		{
-			// Apply any specialization constant values set between code generation and assembling
-			for (const uniform &spec_constant : _module.spec_constants)
-			{
-				// Check if this is a split specialization constant and move data accordingly
-				constant initializer_value = spec_constant.initializer_value;
-				if (spec_constant.type.is_scalar() && spec_constant.offset != 0)
-					initializer_value.as_uint[0] = initializer_value.as_uint[spec_constant.offset];
-
-				preamble += "#define SPEC_CONSTANT_" + spec_constant.unique_name + ' ';
-
-				for (unsigned int i = 0; i < spec_constant.type.components(); ++i)
-				{
-					switch (spec_constant.type.base)
-					{
-					case type::t_bool:
-						preamble += initializer_value.as_uint[i] ? "true" : "false";
-						break;
-					case type::t_int:
-						preamble += std::to_string(initializer_value.as_int[i]);
-						break;
-					case type::t_uint:
-						preamble += std::to_string(initializer_value.as_uint[i]);
-						break;
-					case type::t_float:
-						char temp[64];
-						const std::to_chars_result res = std::to_chars(temp, temp + sizeof(temp), initializer_value.as_float[i]
-#if !defined(_HAS_COMPLETE_CHARCONV) || _HAS_COMPLETE_CHARCONV
-							, std::chars_format::scientific, 8
-#endif
-						);
-						if (res.ec == std::errc())
-							preamble.append(temp, res.ptr);
-						else
-							assert(false);
-						break;
-					}
-
-					if (i + 1 < spec_constant.type.components())
-						preamble += ", ";
-				}
-
-				preamble += '\n';
-			}
-		}
-
 		if (!_cbuffer_block.empty())
 		{
 			if (_shader_model >= 40)
@@ -339,12 +302,12 @@ protected:
 		code += _blocks.at(0);
 
 		// Add texture and sampler definitions
-		for (const sampler &info : _module.samplers)
-			code += _blocks.at(info.id);
+		for (const id id : _sampler_ids)
+			code += _blocks.at(id);
 
 		// Add storage definitions
-		for (const storage &info : _module.storages)
-			code += _blocks.at(info.id);
+		for (const id id : _storage_ids)
+			code += _blocks.at(id);
 
 		// Add function definitions
 		for (const std::unique_ptr<function> &func : _functions)
@@ -369,6 +332,8 @@ protected:
 
 		const auto replace_binding =
 			[](std::string &code, uint32_t binding) {
+				if (code.empty())
+					return;
 				const size_t beg = code.find(": register(") + 12;
 				const size_t end = code.find(')', beg);
 				code.replace(beg, end - beg, std::to_string(binding));
@@ -410,7 +375,7 @@ protected:
 	}
 
 	template <bool is_param = false, bool is_decl = true>
-	void write_type(std::string &s, const type &type, texture_format format = texture_format::unknown) const
+	void write_type(std::string &s, const type &type, effect::texture_format format = effect::texture_format::unknown) const
 	{
 		if constexpr (is_decl)
 		{
@@ -471,34 +436,14 @@ protected:
 			s += "float";
 			break;
 		case type::t_struct:
-			s += id_to_name(type.struct_definition);
+			s += id_to_name(type.base_definition.struct_type->id);
 			return;
 		case type::t_sampler1d_int:
 		case type::t_sampler2d_int:
 		case type::t_sampler3d_int:
-			s += "__sampler";
-			s += to_digit(type.texture_dimension());
-			s += 'D';
-			if (_shader_model >= 40)
-			{
-				s += "_int";
-				if (type.rows > 1)
-					s += to_digit(type.rows);
-			}
-			return;
 		case type::t_sampler1d_uint:
 		case type::t_sampler2d_uint:
 		case type::t_sampler3d_uint:
-			s += "__sampler";
-			s += to_digit(type.texture_dimension());
-			s += 'D';
-			if (_shader_model >= 40)
-			{
-				s += "_uint";
-				if (type.rows > 1)
-					s += to_digit(type.rows);
-			}
-			return;
 		case type::t_sampler1d_float:
 		case type::t_sampler2d_float:
 		case type::t_sampler3d_float:
@@ -507,7 +452,7 @@ protected:
 			s += 'D';
 			if (_shader_model >= 40)
 			{
-				s += "_float";
+				s += type.is_floating_point() ? "_float" : type.is_signed() ? "_int" : "_uint";
 				if (type.rows > 1)
 					s += to_digit(type.rows);
 			}
@@ -515,37 +460,21 @@ protected:
 		case type::t_storage1d_int:
 		case type::t_storage2d_int:
 		case type::t_storage3d_int:
-			s += "RWTexture";
-			s += to_digit(type.texture_dimension());
-			s += "D<";
-			s += "int";
-			if (type.rows > 1)
-				s += to_digit(type.rows);
-			s += '>';
-			return;
 		case type::t_storage1d_uint:
 		case type::t_storage2d_uint:
 		case type::t_storage3d_uint:
-			s += "RWTexture";
-			s += to_digit(type.texture_dimension());
-			s += "D<";
-			s += "uint";
-			if (type.rows > 1)
-				s += to_digit(type.rows);
-			s += '>';
-			return;
 		case type::t_storage1d_float:
 		case type::t_storage2d_float:
 		case type::t_storage3d_float:
 			s += "RWTexture";
 			s += to_digit(type.texture_dimension());
 			s += "D<";
-			if (format == texture_format::r8 || format == texture_format::r16 ||
-				format == texture_format::rg8 || format == texture_format::rg16 ||
-				format == texture_format::rgba8 || format == texture_format::rgba16 ||
-				format == texture_format::rgb10a2)
+			if (format == effect::texture_format::r8 || format == effect::texture_format::r16 ||
+				format == effect::texture_format::rg8 || format == effect::texture_format::rg16 ||
+				format == effect::texture_format::rgba8 || format == effect::texture_format::rgba16 ||
+				format == effect::texture_format::rgb10a2)
 				s += "unorm ";
-			s += "float";
+			s += type.is_floating_point() ? "float" : type.is_signed() ? "int" : "uint";
 			if (type.rows > 1)
 				s += to_digit(type.rows);
 			s += '>';
@@ -555,7 +484,7 @@ protected:
 			return;
 		}
 
-		if (type.rows > 1)
+		if (type.rows > 1 || type.cols > 1) // Matrices with a single row still need the row count (e.g. "float1x3")
 			s += to_digit(type.rows);
 		if (type.cols > 1)
 			s += 'x', s += to_digit(type.cols);
@@ -570,26 +499,34 @@ protected:
 			elem_type.array_length = 0;
 
 			s += "{ ";
-
-			for (unsigned int a = 0; a < data_type.array_length; ++a)
+			for (size_t a = 0; a < static_cast<size_t>(data_type.array_length); ++a)
 			{
-				write_constant(s, elem_type, a < static_cast<unsigned int>(data.array_data.size()) ? data.array_data[a] : constant {});
-				s += ", ";
+				if (a != 0)
+					s += ", ";
+				write_constant(s, elem_type, a < data.array_data.size() ? data.array_data[a] : constant {});
 			}
-
-			// Remove trailing ", "
-			s.erase(s.size() - 2);
-
 			s += " }";
 			return;
 		}
 
 		if (data_type.is_struct())
 		{
-			// The can only be zero initializer struct constants
-			assert(data.as_uint[0] == 0);
+			if (data.array_data.empty())
+			{
+				s += '(' + id_to_name(data_type.base_definition.struct_type->id) + ")0";
+				return;
+			}
 
-			s += '(' + id_to_name(data_type.struct_definition) + ")0";
+			const std::vector<member_type> &member_list = data_type.base_definition.struct_type->member_list;
+
+			s += "{ ";
+			for (size_t i = 0; i < member_list.size(); ++i)
+			{
+				if (i != 0)
+					s += ", ";
+				write_constant(s, member_list[i].type, i < data.array_data.size() ? data.array_data[i] : constant {});
+			}
+			s += " }";
 			return;
 		}
 
@@ -599,36 +536,39 @@ protected:
 		if (!data_type.is_scalar())
 			write_type<false, false>(s, data_type), s += '(';
 
-		for (unsigned int i = 0; i < data_type.components(); ++i)
+		for (unsigned int c = 0; c < data_type.components(); ++c)
 		{
+			if (c != 0)
+				s += ", ";
+
 			switch (data_type.base)
 			{
 			case type::t_bool:
-				s += data.as_uint[i] ? "true" : "false";
+				s += data.as_uint[c] ? "true" : "false";
 				break;
 			case type::t_min16int:
 			case type::t_int:
-				s += std::to_string(data.as_int[i]);
+				s += std::to_string(data.as_int[c]);
 				break;
 			case type::t_min16uint:
 			case type::t_uint:
-				s += std::to_string(data.as_uint[i]);
+				s += std::to_string(data.as_uint[c]);
 				if (_shader_model >= 40)
 					s += 'u';
 				break;
 			case type::t_min16float:
 			case type::t_float:
-				if (std::isnan(data.as_float[i])) {
+				if (std::isnan(data.as_float[c])) {
 					s += "-1.#IND";
 					break;
 				}
-				if (std::isinf(data.as_float[i])) {
-					s += std::signbit(data.as_float[i]) ? "1.#INF" : "-1.#INF";
+				if (std::isinf(data.as_float[c])) {
+					s += std::signbit(data.as_float[c]) ? "-1.#INF" : "1.#INF";
 					break;
 				}
 				{
 					char temp[64];
-					const std::to_chars_result res = std::to_chars(temp, temp + sizeof(temp), data.as_float[i]
+					const std::to_chars_result res = std::to_chars(temp, temp + sizeof(temp), data.as_float[c]
 #if !defined(_HAS_COMPLETE_CHARCONV) || _HAS_COMPLETE_CHARCONV
 						, std::chars_format::scientific, 8
 #endif
@@ -642,12 +582,7 @@ protected:
 			default:
 				assert(false);
 			}
-
-			s += ", ";
 		}
-
-		// Remove trailing ", "
-		s.erase(s.size() - 2);
 
 		if (!data_type.is_scalar())
 			s += ')';
@@ -683,44 +618,65 @@ protected:
 
 		s += '\n';
 	}
-	void write_texture_format(std::string &s, texture_format format)
+	void write_texture_format(std::string &s, effect::texture_format format)
 	{
 		switch (format)
 		{
-		case texture_format::r32i:
+		case effect::texture_format::r32i:
 			s += "int";
 			break;
-		case texture_format::r32u:
+		case effect::texture_format::r32u:
 			s += "uint";
 			break;
-		case texture_format::rgba32i:
+		case effect::texture_format::rgba32i:
 			s += "int4";
 			break;
-		case texture_format::rgba32u:
+		case effect::texture_format::rgba32u:
 			s += "uint4";
 			break;
-		case texture_format::r8:
-		case texture_format::r16:
-		case texture_format::rg8:
-		case texture_format::rg16:
-		case texture_format::rgba8:
-		case texture_format::rgba16:
-		case texture_format::rgb10a2:
+		case effect::texture_format::r8:
+		case effect::texture_format::r16:
+		case effect::texture_format::rg8:
+		case effect::texture_format::rg16:
+		case effect::texture_format::rgba8:
+		case effect::texture_format::rgba16:
+		case effect::texture_format::rgb10a2:
 			s += "unorm float4";
 			break;
 		default:
 			assert(false);
 			[[fallthrough]];
-		case texture_format::unknown:
-		case texture_format::r16f:
-		case texture_format::r32f:
-		case texture_format::rg16f:
-		case texture_format::rg32f:
-		case texture_format::rgba16f:
-		case texture_format::rgba32f:
+		case effect::texture_format::unknown:
+		case effect::texture_format::r16f:
+		case effect::texture_format::r32f:
+		case effect::texture_format::rg16f:
+		case effect::texture_format::rg32f:
+		case effect::texture_format::rgba16f:
+		case effect::texture_format::rgba32f:
 			s += "float4";
 			break;
 		}
+	}
+
+	static std::string escape_name(std::string name)
+	{
+		static const auto stringicmp =
+			[](const std::string &a, const std::string &b) {
+#ifdef _WIN32
+				return _stricmp(a.c_str(), b.c_str()) == 0;
+#else
+				return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](std::string::value_type a, std::string::value_type b) { return std::tolower(a) == std::tolower(b); });
+#endif
+			};
+
+		// The HLSL compiler complains about "technique" and "pass" names in strict mode (no matter the casing)
+		if (stringicmp(name, "line") ||
+			stringicmp(name, "pass") ||
+			stringicmp(name, "technique"))
+			// This is guaranteed to not clash with user defined names, since those starting with an underscore are filtered out in 'define_name'
+			name = '_' + name;
+
+		return name;
 	}
 
 	std::string id_to_name(id id) const
@@ -747,110 +703,107 @@ protected:
 		_names[id] = std::move(name);
 	}
 
-	std::string convert_semantic(const std::string &semantic, uint32_t max_attributes = 1)
+	template <bool is_param = false>
+	void write_declaration(std::string &s, const type &type, const std::string &name) const
 	{
+		write_type<is_param>(s, type);
+		s += ' ';
+		s += name;
+		if (type.is_array())
+			s += '[' + std::to_string(type.array_length) + ']';
+	}
+	void write_declaration_semantic(std::string &s, const std::string &semantic, uint32_t max_attributes = 1)
+	{
+		s += " : ";
+
 		if (_shader_model < 40)
 		{
 			if (semantic == "SV_POSITION")
-				return "POSITION"; // For pixel shaders this has to be "VPOS", so need to redefine that in post
+			{
+				s += "POSITION"; // For pixel shaders this has to be "VPOS", so need to redefine that in post
+				return;
+			}
 			if (semantic == "SV_POINTSIZE")
-				return "PSIZE";
+			{
+				s += "PSIZE";
+				return;
+			}
 			if (semantic.compare(0, 9, "SV_TARGET") == 0)
-				return "COLOR" + semantic.substr(9);
+			{
+				s += "COLOR" + semantic.substr(9);
+				return;
+			}
 			if (semantic == "SV_DEPTH")
-				return "DEPTH";
+			{
+				s += "DEPTH";
+				return;
+			}
 			if (semantic == "SV_VERTEXID")
-				return "TEXCOORD0 /* VERTEXID */";
+			{
+				s += "TEXCOORD0 /* VERTEXID */";
+				return;
+			}
 			if (semantic == "SV_ISFRONTFACE")
-				return "VFACE";
+			{
+				s += "VFACE";
+				return;
+			}
 			if (semantic.compare(0, 3, "SV_") == 0)
-				return semantic; // Unhandled system value semantic
+			{
+				s += semantic; // Unhandled system value semantic
+				return;
+			}
 
-			size_t digit_index = semantic.size() - 1;
-			while (digit_index != 0 && semantic[digit_index] >= '0' && semantic[digit_index] <= '9')
-				digit_index--;
-			digit_index++;
-
+			const size_t digit_index = semantic.find_last_not_of("0123456789") + 1;
 			const std::string semantic_base = semantic.substr(0, digit_index);
-
 			uint32_t semantic_digit = 0;
 			std::from_chars(semantic.c_str() + digit_index, semantic.c_str() + semantic.size(), semantic_digit);
 
-			if (semantic_base == "TEXCOORD")
-			{
-				if (semantic_digit < 15)
-				{
-					assert(_remapped_semantics[semantic_digit].empty() || _remapped_semantics[semantic_digit] == semantic); // Mixing custom semantic names and multiple TEXCOORD indices is not supported
-					_remapped_semantics[semantic_digit] = semantic;
-				}
-			}
-			// Shader model 3 only supports a selected list of semantic names, so need to remap custom ones to that
-			else if (
-				semantic_base != "COLOR" &&
+			// Shader model 3 only supports a selected list of semantic names, so need to remap custom ones
+			// This includes explicit TEXCOORD semantics, so that those cannot collide with the indices assigned to custom ones
+			if (semantic_base != "COLOR" &&
 				semantic_base != "NORMAL" &&
 				semantic_base != "TANGENT" &&
 				semantic_base != "BINORMAL")
 			{
-				// Legal semantic indices are between 0 and 15, but skip first entry in case both custom semantic names and the common TEXCOORD0 exist
-				for (int i = 1; i < 15; ++i)
-				{
-					if (_remapped_semantics[i].empty() || _remapped_semantics[i] == semantic)
-					{
-						for (uint32_t a = 0; a < max_attributes && i + a < 15; ++a)
-							_remapped_semantics[i + a] = semantic_base + std::to_string(semantic_digit + a);
+				// All indices of a semantic name have to map to consecutive TEXCOORD indices (so that e.g. an array with the semantic name matches individual uses of the indices), so reserve them as one block starting at index zero
+				const uint32_t num_indices = semantic_digit + max_attributes;
 
-						return "TEXCOORD" + std::to_string(i) + " /* " + semantic + " */";
-					}
+				for (uint32_t i = 0, a; i + semantic_digit < 15; ++i)
+				{
+					// Find first index where the block is either unused or already assigned to this semantic name
+					for (a = 0; a < num_indices && i + a < 15 && (_remapped_semantics[i + a].empty() || _remapped_semantics[i + a] == semantic_base + std::to_string(a)); ++a)
+						continue;
+					if (a < num_indices)
+						continue;
+					for (a = 0; a < num_indices && i + a < 15; ++a)
+						_remapped_semantics[i + a] = semantic_base + std::to_string(a);
+
+					s += "TEXCOORD" + std::to_string(i + semantic_digit);
+					if (semantic_base != "TEXCOORD" || i != 0)
+						s += " /* " + semantic + " */";
+					return;
 				}
 			}
 		}
 		else
 		{
 			if (semantic.compare(0, 5, "COLOR") == 0)
-				return "SV_TARGET" + semantic.substr(5);
+			{
+				s += "SV_TARGET" + semantic.substr(5);
+				return;
+			}
 		}
 
-		return semantic;
+		s += semantic;
 	}
 
-	static std::string escape_name(std::string name)
+	id   define_struct(const location &loc, std::unique_ptr<struct_type> definition) override
 	{
-		static const auto stringicmp =
-			[](const std::string &a, const std::string &b) {
-#ifdef _WIN32
-				return _stricmp(a.c_str(), b.c_str()) == 0;
-#else
-				return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](std::string::value_type a, std::string::value_type b) { return std::tolower(a) == std::tolower(b); });
-#endif
-			};
+		struct_type &info = *definition;
 
-		// HLSL compiler complains about "technique" and "pass" names in strict mode (no matter the casing)
-		if (stringicmp(name, "line") ||
-			stringicmp(name, "pass") ||
-			stringicmp(name, "technique"))
-			// This is guaranteed to not clash with user defined names, since those starting with an underscore are filtered out in 'define_name'
-			name = '_' + name;
-
-		return name;
-	}
-
-	static void increase_indentation_level(std::string &block)
-	{
-		if (block.empty())
-			return;
-
-		for (size_t pos = 0; (pos = block.find("\n\t", pos)) != std::string::npos; pos += 3)
-			block.replace(pos, 2, "\n\t\t");
-
-		block.insert(block.begin(), '\t');
-	}
-
-	id   define_struct(const location &loc, struct_type &info) override
-	{
-		const id res = info.id = make_id();
+		const id res = info.id = create_id();
 		define_name<naming::unique>(res, info.unique_name);
-
-		_structs.push_back(info);
 
 		std::string &code = _blocks.at(_current_block);
 
@@ -861,25 +814,23 @@ protected:
 		for (const member_type &member : info.member_list)
 		{
 			code += '\t';
-			write_type<true>(code, member.type); // HLSL allows interpolation attributes on struct members, so handle this like a parameter
-			code += ' ' + member.name;
-
-			if (member.type.is_array())
-				code += '[' + std::to_string(member.type.array_length) + ']';
+			write_declaration<true>(code, member.type, member.name);
 
 			if (!member.semantic.empty())
-				code += " : " + convert_semantic(member.semantic, std::max(1u, member.type.components() / 4u) * std::max(1u, member.type.array_length));
-
+				write_declaration_semantic(code, member.semantic, (member.type.is_matrix() ? member.type.cols : 1u) * std::max(1u, member.type.array_length));
 			code += ";\n";
 		}
 
 		code += "};\n";
 
+		_struct_types.push_back(std::move(definition));
+
 		return res;
 	}
-	id   define_texture(const location &, texture &info) override
+
+	id   define_texture(const location &, effect::texture &&info) override
 	{
-		const id res = info.id = make_id();
+		const id res = create_id();
 
 		if (_shader_model < 40 && !info.semantic.empty())
 		{
@@ -892,13 +843,14 @@ protected:
 				_blocks.at(0) += "uniform float2 " + pixel_size_variable_name + " : register(c" + std::to_string(info.semantic_binding) + ");\n";
 		}
 
-		_module.textures.push_back(info);
+		_module.textures.push_back(std::move(info));
+		_texture_ids.push_back(res);
 
 		return res;
 	}
-	id   define_sampler(const location &loc, const texture &tex_info, sampler &info) override
+	id   define_sampler(const location &loc, const effect::texture &tex_info, effect::sampler &&info) override
 	{
-		const id res = info.id = create_block();
+		const id res = create_block();
 		define_name<naming::unique>(res, info.unique_name);
 
 		std::string &code = _blocks.at(res);
@@ -911,8 +863,8 @@ protected:
 		{
 			// Try and reuse a sampler binding with the same sampler description
 			const auto existing_sampler_it = std::find_if(_sampler_lookup.begin(), _sampler_lookup.end(),
-				[this, &info](const sampler_binding &existing_binding) {
-					const sampler_desc &existing_info = _module.samplers[existing_binding.index];
+				[this, &info](const effect::sampler_binding &existing_binding) {
+					const effect::sampler_desc &existing_info = _module.samplers[existing_binding.index];
 					return
 						existing_info.filter == info.filter &&
 						existing_info.address_u == info.address_u &&
@@ -930,7 +882,7 @@ protected:
 			{
 				sampler_state_binding = static_cast<uint32_t>(_sampler_lookup.size());
 
-				sampler_binding s;
+				effect::sampler_binding s;
 				s.index = default_binding;
 				s.entry_point_binding = sampler_state_binding;
 				_sampler_lookup.push_back(std::move(s));
@@ -987,13 +939,14 @@ protected:
 			code += ") }; \n";
 		}
 
-		_module.samplers.push_back(info);
+		_module.samplers.push_back(std::move(info));
+		_sampler_ids.push_back(res);
 
 		return res;
 	}
-	id   define_storage(const location &loc, const texture &tex_info, storage &info) override
+	id   define_storage(const location &loc, const effect::texture &tex_info, effect::storage &&info) override
 	{
-		const id res = info.id = create_block();
+		const id res = create_block();
 		define_name<naming::unique>(res, info.unique_name);
 
 		// Default to a register index equivalent to the entry in the storage list (this is later overwritten in 'finalize_code_for_entry_point' to a more optimal placement)
@@ -1012,35 +965,65 @@ protected:
 			code += ' ' + info.unique_name + " : register(u" + std::to_string(default_binding) + ");\n";
 		}
 
-		_module.storages.push_back(info);
+		_module.storages.push_back(std::move(info));
+		_storage_ids.push_back(res);
 
 		return res;
 	}
-	id   define_uniform(const location &loc, uniform &info) override
+	id   define_uniform(const location &loc, effect::uniform &&info) override
 	{
-		const id res = make_id();
+		const id res = create_id();
 		define_name<naming::unique>(res, info.unique_name);
 
-		if (_uniforms_to_spec_constants && info.has_initializer_value)
+		if (_uniforms_to_spec_constants && info.has_initializer_value && !info.type.is_array())
 		{
 			info.size = info.type.components() * 4;
-			if (info.type.is_array())
-				info.size *= info.type.array_length;
-
-			std::string &code = _blocks.at(_current_block);
-
-			write_location(code, loc);
 
 			assert(!info.type.has(type::q_static) && !info.type.has(type::q_const));
 
+			std::string &code = _blocks.at(_current_block);
+
+			// Give each scalar component its own specialization constant ID, assigned consecutively in order of declaration and components
+			// The value of each is a literal of the scalar type in a 'SPEC_CONSTANT_<ID>' macro, which can be overridden by defining it before this point
+			const uint32_t base_spec_id = _spec_constant_id;
+			_spec_constant_id += info.type.components();
+
+			type scalar_type = info.type;
+			scalar_type.rows = 1;
+			scalar_type.cols = 1;
+
+			for (unsigned int c = 0; c < info.type.components(); ++c)
+			{
+				const std::string spec_name = "SPEC_CONSTANT_" + std::to_string(base_spec_id + c);
+
+				constant scalar_value = {};
+				scalar_value.as_uint[0] = info.initializer_value.as_uint[c];
+
+				code += "#ifndef " + spec_name + '\n';
+				code += "#define " + spec_name + ' ';
+				write_constant(code, scalar_type, scalar_value);
+				code += '\n';
+				code += "#endif\n";
+			}
+
+			write_location(code, loc);
+
 			code += "static const ";
-			write_type(code, info.type);
-			code += ' ' + id_to_name(res) + " = ";
+			write_declaration(code, info.type, id_to_name(res));
+			code += " = ";
+
 			if (!info.type.is_scalar())
 				write_type<false, false>(code, info.type);
-			code += "(SPEC_CONSTANT_" + info.unique_name + ");\n";
+			code += '(';
+			for (unsigned int c = 0; c < info.type.components(); ++c)
+			{
+				if (c != 0)
+					code += ", ";
+				code += "SPEC_CONSTANT_" + std::to_string(base_spec_id + c);
+			}
+			code += ");\n";
 
-			_module.spec_constants.push_back(info);
+			_module.spec_constants.push_back(std::move(info));
 		}
 		else
 		{
@@ -1075,7 +1058,7 @@ protected:
 			if (_shader_model < 40)
 			{
 				// The HLSL compiler tries to evaluate boolean values with temporary registers, which breaks branches, so force it to use constant float registers
-				if (type.is_boolean())
+				if (type.is_boolean() && !type.is_array())
 					type.base = type::t_float;
 
 				// Simply put each uniform into a separate constant register in shader model 3 for now
@@ -1083,11 +1066,7 @@ protected:
 				_module.total_uniform_size *= 4;
 			}
 
-			write_type(_cbuffer_block, type);
-			_cbuffer_block += ' ' + id_to_name(res);
-
-			if (info.type.is_array())
-				_cbuffer_block += '[' + std::to_string(info.type.array_length) + ']';
+			write_declaration(_cbuffer_block, type, id_to_name(res));
 
 			if (_shader_model < 40)
 			{
@@ -1098,11 +1077,12 @@ protected:
 
 			_cbuffer_block += ";\n";
 
-			_module.uniforms.push_back(info);
+			_module.uniforms.push_back(std::move(info));
 		}
 
 		return res;
 	}
+
 	id   define_variable(const location &loc, const type &type, std::string name, bool global, id initializer_value) override
 	{
 		// Constant variables with a constant initializer can just point to the initializer SSA variable, since they cannot be modified anyway, thus saving an unnecessary assignment
@@ -1113,7 +1093,7 @@ protected:
 				}) != _constant_lookup.end())
 			return initializer_value;
 
-		const id res = make_id();
+		const id res = create_id();
 
 		if (!name.empty())
 			define_name<naming::general>(res, name);
@@ -1124,12 +1104,7 @@ protected:
 
 		if (!global)
 			code += '\t';
-
-		write_type(code, type);
-		code += ' ' + id_to_name(res);
-
-		if (type.is_array())
-			code += '[' + std::to_string(type.array_length) + ']';
+		write_declaration(code, type, id_to_name(res));
 
 		if (initializer_value != 0)
 			code += " = " + id_to_name(initializer_value);
@@ -1138,68 +1113,60 @@ protected:
 
 		return res;
 	}
-	id   define_function(const location &loc, function &info) override
+	id   define_function(const location &loc, std::unique_ptr<function> definition) override
 	{
-		const id res = info.id = make_id();
+		function &info = *definition;
+
+		const id res = info.id = create_id();
 		define_name<naming::unique>(res, info.unique_name);
 
-		assert(_current_block == 0 && (_current_function_declaration.empty() || info.type != shader_type::unknown));
-		std::string &code = _current_function_declaration;
+		// Function declaration is stored in the block with the ID of the function, the function body is appended to it in 'leave_function'
+		std::string &code = _blocks[res];
 
 		write_location(code, loc);
 
-		write_type(code, info.return_type);
-		code += ' ' + id_to_name(res) + '(';
+		write_declaration(code, info.return_type, id_to_name(res));
+		code += '(';
 
-		for (member_type &param : info.parameter_list)
+		for (size_t i = 0; i < info.parameter_list.size(); ++i)
 		{
-			param.id = make_id();
+			member_type &param = info.parameter_list[i];
+
+			param.id = create_id();
 			define_name<naming::unique>(param.id, param.name);
 
+			if (i != 0)
+				code += ',';
 			code += '\n';
-			write_location(code, param.location);
-			code += '\t';
-			write_type<true>(code, param.type);
-			code += ' ' + id_to_name(param.id);
 
-			if (param.type.is_array())
-				code += '[' + std::to_string(param.type.array_length) + ']';
+			write_location(code, param.location);
+
+			code += '\t';
+			write_declaration<true>(code, param.type, id_to_name(param.id));
 
 			if (!param.semantic.empty())
-				code += " : " + convert_semantic(param.semantic, std::max(1u, param.type.cols / 4u) * std::max(1u, param.type.array_length));
-
-			code += ',';
+				write_declaration_semantic(code, param.semantic, (param.type.is_matrix() ? param.type.cols : 1u) * std::max(1u, param.type.array_length));
 		}
-
-		// Remove trailing comma
-		if (!info.parameter_list.empty())
-			code.pop_back();
 
 		code += ')';
 
 		if (!info.return_semantic.empty())
-			code += " : " + convert_semantic(info.return_semantic);
+			write_declaration_semantic(code, info.return_semantic);
 
 		code += '\n';
 
-		_functions.push_back(std::make_unique<function>(info));
-		_current_function = _functions.back().get();
+		_functions.push_back(std::move(definition));
 
 		return res;
 	}
 
 	void define_entry_point(function &func) override
 	{
-		// Modify entry point name since a new function is created for it below
-		assert(!func.unique_name.empty() && func.unique_name[0] == 'F');
-		if (_shader_model < 40 || func.type == shader_type::compute)
-			func.unique_name[0] = 'E';
-
-		if (func.type == shader_type::compute)
-			func.unique_name +=
-				'_' + std::to_string(func.num_threads[0]) +
-				'_' + std::to_string(func.num_threads[1]) +
-				'_' + std::to_string(func.num_threads[2]);
+		if (_shader_model >= 40 && func.type != shader_type::compute)
+		{
+			assert(func.unique_name[0] == 'E');
+			func.unique_name[0] = 'F';
+		}
 
 		if (std::find_if(_module.entry_points.begin(), _module.entry_points.end(),
 				[&func](const std::pair<std::string, shader_type> &entry_point) {
@@ -1213,7 +1180,8 @@ protected:
 		if (_shader_model >= 40 && func.type != shader_type::compute)
 			return;
 
-		function entry_point = func;
+		std::unique_ptr<function> definition = std::make_unique<function>(func);
+		function &entry_point = *definition;
 		entry_point.referenced_functions.push_back(func.id);
 
 		const auto is_color_semantic = [](const std::string &semantic) {
@@ -1221,7 +1189,7 @@ protected:
 		const auto is_position_semantic = [](const std::string &semantic) {
 			return semantic == "SV_POSITION" || semantic == "POSITION"; };
 
-		const id ret = make_id();
+		const id ret = create_id();
 		define_name<naming::general>(ret, "ret");
 
 		std::string position_variable_name;
@@ -1229,7 +1197,7 @@ protected:
 			if (func.type == shader_type::vertex && func.return_type.is_struct())
 			{
 				// If this function returns a struct which contains a position output, keep track of its member name
-				for (const member_type &member : get_struct(func.return_type.struct_definition).member_list)
+				for (const member_type &member : func.return_type.base_definition.struct_type->member_list)
 					if (is_position_semantic(member.semantic))
 						position_variable_name = id_to_name(ret) + '.' + member.name;
 			}
@@ -1250,7 +1218,7 @@ protected:
 		{
 			if (func.type == shader_type::vertex && param.type.is_struct())
 			{
-				for (const member_type &member : get_struct(param.type.struct_definition).member_list)
+				for (const member_type &member : param.type.base_definition.struct_type->member_list)
 					if (is_position_semantic(member.semantic))
 						position_variable_name = id_to_name(param.id) + '.' + member.name;
 			}
@@ -1267,14 +1235,17 @@ protected:
 			}
 		}
 
-		assert(_current_function_declaration.empty());
+		define_function({}, std::move(definition));
+
 		if (func.type == shader_type::compute)
-			_current_function_declaration += "[numthreads(" +
+		{
+			_blocks.at(entry_point.id).insert(0, "[numthreads(" +
 				std::to_string(func.num_threads[0]) + ", " +
 				std::to_string(func.num_threads[1]) + ", " +
-				std::to_string(func.num_threads[2]) + ")]\n";
+				std::to_string(func.num_threads[2]) + ")]\n");
+		}
 
-		define_function({}, entry_point);
+		enter_function(&entry_point);
 		enter_block(create_block());
 
 		std::string &code = _blocks.at(_current_block);
@@ -1293,33 +1264,25 @@ protected:
 		}
 		else if (!func.return_type.is_void())
 		{
-			write_type(code, func.return_type);
-			code += ' ' + id_to_name(ret) + " = ";
+			write_declaration(code, func.return_type, id_to_name(ret));
+			code += " = ";
 		}
 
 		// Call the function this entry point refers to
 		code += id_to_name(func.id) + '(';
-
 		for (size_t i = 0; i < func.parameter_list.size(); ++i)
 		{
+			if (i != 0)
+				code += ", ";
 			code += id_to_name(entry_point.parameter_list[i].id);
 
-			const member_type &param = func.parameter_list[i];
-
-			if (is_color_semantic(param.semantic))
+			if (is_color_semantic(func.parameter_list[i].semantic))
 			{
 				code += '.';
-				for (unsigned int c = 0; c < param.type.rows; c++)
+				for (unsigned int c = 0; c < func.parameter_list[i].type.rows; c++)
 					code += "xyzw"[c];
 			}
-
-			code += ", ";
 		}
-
-		// Remove trailing ", "
-		if (!entry_point.parameter_list.empty())
-			code.erase(code.size() - 2);
-
 		code += ')';
 
 		// Cast the output value to a four-component vector
@@ -1333,7 +1296,7 @@ protected:
 		code += ";\n";
 
 		// Shift everything by half a viewport pixel to work around the different half-pixel offset in D3D9 (https://aras-p.info/blog/2016/04/08/solving-dx9-half-pixel-offset/)
-		if (func.type == shader_type::vertex && !position_variable_name.empty()) // Check if we are in a vertex shader definition
+		if (_shader_model < 40 && func.type == shader_type::vertex && !position_variable_name.empty()) // Check if we are in a vertex shader definition
 			code += '\t' + position_variable_name + ".xy += __TEXEL_SIZE__ * " + position_variable_name + ".ww;\n";
 
 		leave_block_and_return(func.return_type.is_void() ? 0 : ret);
@@ -1347,7 +1310,7 @@ protected:
 		else if (exp.chain.empty() && !force_new_id) // Can refer to values without access chain directly
 			return exp.base;
 
-		const id res = make_id();
+		const id res = create_id();
 
 		std::string type, expr_code = id_to_name(exp.base);
 
@@ -1363,7 +1326,7 @@ protected:
 				break;
 			case expression::operation::op_member:
 				expr_code += '.';
-				expr_code += get_struct(op.from.struct_definition).member_list[op.index].name;
+				expr_code += op.from.base_definition.struct_type->member_list[op.index].name;
 				break;
 			case expression::operation::op_dynamic_index:
 				expr_code += '[' + id_to_name(op.index) + ']';
@@ -1400,8 +1363,9 @@ protected:
 			std::string &code = _blocks.at(_current_block);
 
 			code += '\t';
-			write_type(code, exp.type);
-			code += ' ' + id_to_name(res) + " = " + expr_code + ";\n";
+			write_declaration(code, exp.type, id_to_name(res));
+
+			code += " = " + expr_code + ";\n";
 		}
 		else
 		{
@@ -1425,7 +1389,7 @@ protected:
 			{
 			case expression::operation::op_member:
 				code += '.';
-				code += get_struct(op.from.struct_definition).member_list[op.index].name;
+				code += op.from.base_definition.struct_type->member_list[op.index].name;
 				break;
 			case expression::operation::op_dynamic_index:
 				code += '[' + id_to_name(op.index) + ']';
@@ -1457,9 +1421,9 @@ protected:
 
 	id   emit_constant(const type &data_type, const constant &data) override
 	{
-		const id res = make_id();
+		const id res = create_id();
 
-		if (data_type.is_array())
+		if (data_type.is_array() || (data_type.is_struct() && !data.array_data.empty()))
 		{
 			assert(data_type.has(type::q_const));
 
@@ -1474,20 +1438,23 @@ protected:
 					});
 				it != _constant_lookup.end())
 				return std::get<2>(*it); // Reuse existing constant instead of duplicating the definition
-			else
+			else if (!data_type.is_struct()) // Struct constants may contain nested arrays, which the lookup does not compare, so do not reuse them
 				_constant_lookup.push_back({ data_type, data, res });
 
 			// Put constant variable into global scope, so that it can be reused in different blocks
 			std::string &code = _blocks.at(0);
 
-			// Array constants need to be stored in a constant variable as they cannot be used in-place
+			// Array and struct constants need to be stored in a constant variable as they cannot be used in-place
 			code += "static const ";
 			write_type<false, false>(code, data_type);
 			code += ' ' + id_to_name(res);
-			code += '[' + std::to_string(data_type.array_length) + ']';
+			if (data_type.is_array())
+				code += '[' + std::to_string(data_type.array_length) + ']';
 			code += " = ";
+
 			write_constant(code, data_type, data);
 			code += ";\n";
+
 			return res;
 		}
 
@@ -1498,17 +1465,27 @@ protected:
 		return res;
 	}
 
-	id   emit_unary_op(const location &loc, tokenid op, const type &res_type, id val) override
+	std::string &begin_statement(const location &loc, const type &res_type, id res)
 	{
-		const id res = make_id();
-
 		std::string &code = _blocks.at(_current_block);
 
 		write_location(code, loc);
 
 		code += '\t';
-		write_type(code, res_type);
-		code += ' ' + id_to_name(res) + " = ";
+		if (!res_type.is_void())
+		{
+			write_declaration(code, res_type, id_to_name(res));
+			code += " = ";
+		}
+
+		return code;
+	}
+
+	id   emit_unary_op(const location &loc, tokenid op, const type &res_type, id val) override
+	{
+		const id res = create_id();
+
+		std::string &code = begin_statement(loc, res_type, res);
 
 		if (_shader_model < 40 && op == tokenid::tilde)
 			code += "0xFFFFFFFF - "; // Emulate bitwise not operator on shader model 3
@@ -1521,15 +1498,9 @@ protected:
 	}
 	id   emit_binary_op(const location &loc, tokenid op, const type &res_type, const type &, id lhs, id rhs) override
 	{
-		const id res = make_id();
+		const id res = create_id();
 
-		std::string &code = _blocks.at(_current_block);
-
-		write_location(code, loc);
-
-		code += '\t';
-		write_type(code, res_type);
-		code += ' ' + id_to_name(res) + " = ";
+		std::string &code = begin_statement(loc, res_type, res);
 
 		if (_shader_model < 40)
 		{
@@ -1633,20 +1604,11 @@ protected:
 		if (op != tokenid::question)
 			return assert(false), 0; // Should never happen, since this is the only ternary operator currently supported
 
-		const id res = make_id();
+		const id res = create_id();
 
-		std::string &code = _blocks.at(_current_block);
+		std::string &code = begin_statement(loc, res_type, res);
 
-		write_location(code, loc);
-
-		code += '\t';
-		write_type(code, res_type);
-		code += ' ' + id_to_name(res);
-
-		if (res_type.is_array())
-			code += '[' + std::to_string(res_type.array_length) + ']';
-
-		code += " = " + id_to_name(condition) + " ? " + id_to_name(true_value) + " : " + id_to_name(false_value) + ";\n";
+		code += id_to_name(condition) + " ? " + id_to_name(true_value) + " : " + id_to_name(false_value) + ";\n";
 
 		return res;
 	}
@@ -1657,37 +1619,17 @@ protected:
 			assert(arg.chain.empty() && arg.base != 0);
 #endif
 
-		const id res = make_id();
+		const id res = create_id();
 
-		std::string &code = _blocks.at(_current_block);
-
-		write_location(code, loc);
-
-		code += '\t';
-
-		if (!res_type.is_void())
-		{
-			write_type(code, res_type);
-			code += ' ' + id_to_name(res);
-
-			if (res_type.is_array())
-				code += '[' + std::to_string(res_type.array_length) + ']';
-
-			code += " = ";
-		}
+		std::string &code = begin_statement(loc, res_type, res);
 
 		code += id_to_name(function) + '(';
-
-		for (const expression &arg : args)
+		for (size_t i = 0; i < args.size(); ++i)
 		{
-			code += id_to_name(arg.base);
-			code += ", ";
+			if (i != 0)
+				code += ", ";
+			code += id_to_name(args[i].base);
 		}
-
-		// Remove trailing ", "
-		if (!args.empty())
-			code.erase(code.size() - 2);
-
 		code += ");\n";
 
 		return res;
@@ -1699,25 +1641,15 @@ protected:
 			assert(arg.chain.empty() && arg.base != 0);
 #endif
 
-		const id res = make_id();
+		const id res = create_id();
 
-		std::string &code = _blocks.at(_current_block);
+		std::string &code = begin_statement(loc, res_type, res);
 
 		enum
 		{
 		#define IMPLEMENT_INTRINSIC_HLSL(name, i, code) name##i,
 			#include "effect_symbol_table_intrinsics.inl"
 		};
-
-		write_location(code, loc);
-
-		code += '\t';
-
-		if (!res_type.is_void())
-		{
-			write_type(code, res_type);
-			code += ' ' + id_to_name(res) + " = ";
-		}
 
 		switch (intrinsic)
 		{
@@ -1735,40 +1667,27 @@ protected:
 	{
 #ifndef NDEBUG
 		for (const expression &arg : args)
-			assert((arg.type.is_scalar() || res_type.is_array()) && arg.chain.empty() && arg.base != 0);
+			assert((arg.type.is_scalar() || res_type.is_array() || res_type.is_struct()) && arg.chain.empty() && arg.base != 0);
 #endif
 
-		const id res = make_id();
+		const id res = create_id();
 
-		std::string &code = _blocks.at(_current_block);
+		std::string &code = begin_statement(loc, res_type, res);
 
-		write_location(code, loc);
-
-		code += '\t';
-		write_type(code, res_type);
-		code += ' ' + id_to_name(res);
-
-		if (res_type.is_array())
-			code += '[' + std::to_string(res_type.array_length) + ']';
-
-		code += " = ";
-
-		if (res_type.is_array())
+		// Arrays and structs can only be constructed with an initializer list
+		if (res_type.is_array() || res_type.is_struct())
 			code += "{ ";
 		else
 			write_type<false, false>(code, res_type), code += '(';
 
-		for (const expression &arg : args)
+		for (size_t i = 0; i < args.size(); ++i)
 		{
-			code += id_to_name(arg.base);
-			code += ", ";
+			if (i != 0)
+				code += ", ";
+			code += id_to_name(args[i].base);
 		}
 
-		// Remove trailing ", "
-		if (!args.empty())
-			code.erase(code.size() - 2);
-
-		if (res_type.is_array())
+		if (res_type.is_array() || res_type.is_struct())
 			code += " }";
 		else
 			code += ')';
@@ -1827,21 +1746,23 @@ protected:
 		increase_indentation_level(true_statement_data);
 		increase_indentation_level(false_statement_data);
 
-		const id res = make_id();
+		const id res = create_id();
 
 		code += _blocks.at(condition_block);
 
 		code += '\t';
-		write_type(code, res_type);
-		code += ' ' + id_to_name(res) + ";\n";
+		write_declaration(code, res_type, id_to_name(res));
+		code += ";\n";
 
 		write_location(code, loc);
 
 		code += "\tif (" + id_to_name(condition_value) + ")\n\t{\n";
-		code += (true_statement_block != condition_block ? true_statement_data : std::string());
+		if (true_statement_block != condition_block)
+			code += true_statement_data;
 		code += "\t\t" + id_to_name(res) + " = " + id_to_name(true_value) + ";\n";
 		code += "\t}\n\telse\n\t{\n";
-		code += (false_statement_block != condition_block ? false_statement_data : std::string());
+		if (false_statement_block != condition_block)
+			code += false_statement_data;
 		code += "\t\t" + id_to_name(res) + " = " + id_to_name(false_value) + ";\n";
 		code += "\t}\n";
 
@@ -1879,16 +1800,22 @@ protected:
 		if (condition_block == 0)
 		{
 			// Convert the last SSA variable initializer to an assignment statement
-			const size_t pos_assign = continue_data.rfind(condition_name);
-			const size_t pos_prev_assign = continue_data.rfind('\t', pos_assign);
-			continue_data.erase(pos_prev_assign + 1, pos_assign - pos_prev_assign - 1);
+			// The condition may also be a constant or an existing variable/expression (e.g. "while (false)"), in which case there is no initializer to convert and no variable to declare
+			const size_t pos_assign = continue_data.rfind(' ' + condition_name + " = ");
+			const bool is_condition_declared_in_continue_block = pos_assign != std::string::npos;
+			if (is_condition_declared_in_continue_block)
+			{
+				const size_t pos_prev_assign = continue_data.rfind('\t', pos_assign);
+				continue_data.erase(pos_prev_assign + 1, pos_assign - pos_prev_assign);
+			}
 
 			// We need to add the continue block to all "continue" statements as well
 			const std::string continue_id = "__CONTINUE__" + std::to_string(continue_block);
 			for (size_t offset = 0; (offset = loop_data.find(continue_id, offset)) != std::string::npos; offset += continue_data.size())
 				loop_data.replace(offset, continue_id.size(), continue_data);
 
-			code += "\tbool " + condition_name + ";\n";
+			if (is_condition_declared_in_continue_block)
+				code += "\tbool " + condition_name + ";\n";
 
 			write_location(code, loc);
 
@@ -1909,7 +1836,7 @@ protected:
 			// Check 'condition_name' instead of 'condition_value' here to also catch cases where a constant boolean expression was passed in as loop condition
 			bool use_break_statement_for_condition = (_shader_model < 40 && condition_name != "true") &&
 				std::find_if(_module.uniforms.begin(), _module.uniforms.end(),
-					[&](const uniform &info) {
+					[&](const effect::uniform &info) {
 						return condition_data.find(info.name) != std::string::npos || condition_name.find(info.name) != std::string::npos;
 					}) != _module.uniforms.end();
 
@@ -1974,7 +1901,16 @@ protected:
 
 		code += _blocks.at(selector_block);
 
-		if (_shader_model >= 40)
+		// An empty switch statement is not valid HLSL, so leave it out
+		if (case_literal_and_labels.empty() && default_block == _current_block)
+		{
+			_blocks.erase(selector_block);
+			return;
+		}
+
+		const size_t switch_offset = code.size();
+
+		if (_shader_model >= 40 && !case_literal_and_labels.empty())
 		{
 			write_location(code, loc);
 
@@ -2043,34 +1979,37 @@ protected:
 
 			code += "\t[unroll] do { "; // This dummy loop makes "break" statements work
 
-			if (flags & 0x1) code += "[flatten] ";
-			if (flags & 0x2) code += "[branch] ";
-
-			std::vector<id> labels = case_literal_and_labels;
-			for (size_t i = 0; i < labels.size(); i += 2)
+			if (!case_literal_and_labels.empty())
 			{
-				if (labels[i + 1] == 0)
-					continue; // Happens if a case was already handled, see below
+				if (flags & 0x1) code += "[flatten] ";
+				if (flags & 0x2) code += "[branch] ";
 
-				code += "if (" + id_to_name(selector_value) + " == " + std::to_string(labels[i]);
-
-				for (size_t k = i + 2; k < labels.size(); k += 2)
+				std::vector<id> labels = case_literal_and_labels;
+				for (size_t i = 0; i < labels.size(); i += 2)
 				{
-					if (labels[k + 1] == 0 || labels[k + 1] != labels[i + 1])
-						continue;
+					if (labels[i + 1] == 0)
+						continue; // Happens if a case was already handled, see below
 
-					code += " || " + id_to_name(selector_value) + " == " + std::to_string(labels[k]);
-					labels[k + 1] = 0;
+					code += "if (" + id_to_name(selector_value) + " == " + std::to_string(labels[i]);
+
+					for (size_t k = i + 2; k < labels.size(); k += 2)
+					{
+						if (labels[k + 1] == 0 || labels[k + 1] != labels[i + 1])
+							continue;
+
+						code += " || " + id_to_name(selector_value) + " == " + std::to_string(labels[k]);
+						labels[k + 1] = 0;
+					}
+
+					assert(case_blocks[i / 2] != 0);
+					std::string &case_data = _blocks.at(case_blocks[i / 2]);
+
+					increase_indentation_level(case_data);
+
+					code += ")\n\t{\n";
+					code += case_data;
+					code += "\t}\n\telse\n\t";
 				}
-
-				assert(case_blocks[i / 2] != 0);
-				std::string &case_data = _blocks.at(case_blocks[i / 2]);
-
-				increase_indentation_level(case_data);
-
-				code += ")\n\t{\n";
-				code += case_data;
-				code += "\t}\n\telse\n\t";
 			}
 
 			code += "{\n";
@@ -2087,6 +2026,20 @@ protected:
 			}
 
 			code += "\t} } while (false);\n";
+		}
+
+		// HLSL does not allow "continue" in switch statements, so replace them with setting a flag and breaking out of the switch statement, after which the actual "continue" is done
+		if (const size_t continue_offset = code.find("__CONTINUE__", switch_offset); continue_offset != std::string::npos)
+		{
+			const std::string continue_id = code.substr(continue_offset, code.find('\t', continue_offset) - continue_offset);
+
+			const std::string replacement = '\t' + id_to_name(_current_block) + " = true; break;";
+			for (size_t offset = continue_offset; (offset = code.find(continue_id, offset)) != std::string::npos; offset += replacement.size())
+				code.replace(offset, code.find("continue;", offset) + 9 - offset, replacement);
+
+			code.insert(switch_offset, "\tbool " + id_to_name(_current_block) + " = false;\n");
+			// This is again replaced by the next outer switch statement, if there is one inside the same loop
+			code += "\tif (" + id_to_name(_current_block) + ")\n\t{\n" + continue_id + "\t\tcontinue;\n\t}\n";
 		}
 
 		// Remove consumed blocks to save memory
@@ -2106,7 +2059,7 @@ protected:
 
 	id   create_block() override
 	{
-		const id res = make_id();
+		const id res = create_id();
 
 		std::string &block = _blocks.emplace(res, std::string()).first->second;
 		// Reserve a decently big enough memory block to avoid frequent reallocations
@@ -2127,6 +2080,8 @@ protected:
 	}
 	id   leave_block_and_kill() override
 	{
+		assert(is_in_function());
+
 		if (!is_in_block())
 			return 0;
 
@@ -2137,9 +2092,8 @@ protected:
 		const type &return_type = _current_function->return_type;
 		if (!return_type.is_void())
 		{
-			// HLSL compiler doesn't handle discard like a shader kill
 			// Add a return statement to exit functions in case discard is the last control flow statement
-			// See https://docs.microsoft.com/windows/win32/direct3dhlsl/discard--sm4---asm-
+			// The HLSL compiler does not handle discard like a shader kill (see https://docs.microsoft.com/windows/win32/direct3dhlsl/discard--sm4---asm-)
 			code += "\treturn ";
 			write_constant(code, return_type, constant());
 			code += ";\n";
@@ -2153,6 +2107,8 @@ protected:
 	}
 	id   leave_block_and_return(id value) override
 	{
+		assert(is_in_function());
+
 		if (!is_in_block())
 			return 0;
 
@@ -2204,20 +2160,27 @@ protected:
 
 		return set_block(0);
 	}
+
+	void enter_function(function *info) override
+	{
+		assert(!is_in_function() && !is_in_block());
+
+		_current_function = info;
+	}
 	void leave_function() override
 	{
-		assert(_current_function != nullptr && _last_block != 0);
+		assert(is_in_function() && _last_block != 0);
 
-		_blocks.emplace(_current_function->id, _current_function_declaration + "{\n" + _blocks.at(_last_block) + "}\n");
+		_blocks.at(_current_function->id) += "{\n" + _blocks.at(_last_block) + "}\n";
 
 		_current_function = nullptr;
-		_current_function_declaration.clear();
 	}
 };
 
 #ifndef RESHADEFX_CODEGEN_HLSL_INLINE
-codegen *reshadefx::create_codegen_hlsl(unsigned int shader_model, bool debug_info, bool uniforms_to_spec_constants)
+void reshadefx::parser::set_codegen_hlsl(unsigned int shader_model, bool debug_info, bool uniforms_to_spec_constants)
 {
-	return new codegen_hlsl(shader_model, debug_info, uniforms_to_spec_constants);
+	delete _codegen;
+	_codegen = new codegen_hlsl(shader_model, debug_info, uniforms_to_spec_constants);
 }
 #endif

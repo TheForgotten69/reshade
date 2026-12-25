@@ -99,7 +99,7 @@ std::filesystem::path get_module_path(HMODULE module)
 static PVOID s_exception_handler_handle = nullptr;
 #endif
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 {
 	switch (fdwReason)
 	{
@@ -114,13 +114,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 			const std::filesystem::path module_name = g_reshade_dll_path.stem();
 
 			const bool is_d3d = _wcsnicmp(module_name.c_str(), L"d3d", 3) == 0;
+			const bool is_ddraw = _wcsicmp(module_name.c_str(), L"ddraw") == 0;
 			const bool is_dxgi = _wcsicmp(module_name.c_str(), L"dxgi") == 0;
 			const bool is_opengl = _wcsicmp(module_name.c_str(), L"opengl32") == 0;
 			const bool is_dinput = _wcsnicmp(module_name.c_str(), L"dinput", 6) == 0;
 			const bool is_asi = g_reshade_dll_path.extension() == L".asi";
 
 			// UWP apps do not have write access to the application directory, so never default the base path to it for them
-			const bool default_base_to_target_executable_path = !is_d3d && !is_dxgi && !is_opengl && !is_dinput && !is_asi && !is_uwp_app();
+			const bool default_base_to_target_executable_path = !is_d3d && !is_ddraw && !is_dxgi && !is_opengl && !is_dinput && !is_asi && !is_uwp_app();
 
 			g_reshade_base_path = get_base_path(default_base_to_target_executable_path);
 
@@ -389,8 +390,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
 			// Hooks were already uninstalled now, so after returning from any existing 'GetMessage' hook call, application will call the real one next and things continue to work
 			if (g_exit_event != nullptr)
 			{
-				SetEvent(g_exit_event);
-				Sleep(1000);
+				// When the process is terminating, all other threads were already stopped
+				if (lpReserved == nullptr)
+				{
+					SetEvent(g_exit_event);
+					Sleep(1000);
+				}
+
 				CloseHandle(g_exit_event);
 			}
 

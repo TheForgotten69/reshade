@@ -33,12 +33,12 @@ namespace reshade::vulkan
 		device_impl *const _device;
 
 		VkSwapchainCreateInfoKHR _create_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-		void *_hwnd = nullptr;
+		HWND _hwnd = nullptr;
+		std::vector<VkImage> _back_buffers;
 		uint32_t _swap_index = 0;
 		bool _retired = false;
 		bool _runtime_destroyed = false;
 
-		std::vector<VkImage> _images;
 		std::vector<api::resource> _proxy_images;
 		std::vector<api::resource> _proxy_srgb_images;
 		std::vector<bool> _proxy_srgb_images_initialized;
@@ -57,6 +57,7 @@ namespace reshade::vulkan
 		using swapchain_impl::_proxy_images;
 		using swapchain_impl::_proxy_srgb_images;
 		using swapchain_impl::_proxy_srgb_images_initialized;
+		using swapchain_impl::_back_buffers;
 		using swapchain_impl::_swap_index;
 		using swapchain_impl::_retired;
 		using swapchain_impl::_runtime_destroyed;

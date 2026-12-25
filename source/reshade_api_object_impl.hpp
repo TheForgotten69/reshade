@@ -15,7 +15,11 @@
 namespace reshade::api
 {
 	template <typename T, typename... api_object_base>
-	class RESHADE_API_NOVTABLE api_object_impl : public api_object_base...
+	class
+#ifdef _MSC_VER
+		__declspec(novtable)
+#endif
+		api_object_impl : public api_object_base...
 	{
 		static_assert(sizeof(T) <= sizeof(uint64_t));
 

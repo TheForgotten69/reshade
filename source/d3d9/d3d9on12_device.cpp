@@ -24,11 +24,7 @@ Direct3DDevice9On12::~Direct3DDevice9On12()
 
 bool Direct3DDevice9On12::check_and_upgrade_interface(REFIID riid)
 {
-	if (riid == __uuidof(this) ||
-		riid == __uuidof(IDirect3DDevice9On12))
-		return true;
-
-	return false;
+	return riid == __uuidof(IDirect3DDevice9On12);
 }
 
 HRESULT STDMETHODCALLTYPE Direct3DDevice9On12::QueryInterface(REFIID riid, void **ppvObj)
@@ -63,6 +59,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9On12::GetD3D12Device(REFIID riid, void 
 HRESULT STDMETHODCALLTYPE Direct3DDevice9On12::UnwrapUnderlyingResource(IDirect3DResource9 *pResource, ID3D12CommandQueue *pCommandQueue, REFIID riid, void **ppvResource12)
 {
 	if (com_ptr<D3D12CommandQueue> command_queue_proxy;
+		pCommandQueue &&
 		SUCCEEDED(pCommandQueue->QueryInterface(&command_queue_proxy)))
 		pCommandQueue = command_queue_proxy->_orig;
 

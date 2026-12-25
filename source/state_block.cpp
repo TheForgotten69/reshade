@@ -4,17 +4,15 @@
  */
 
 #include "state_block.hpp"
-#if defined(_WIN32)
+#ifdef _WIN32
 #include "d3d9/d3d9_impl_state_block.hpp"
 #include "d3d10/d3d10_impl_state_block.hpp"
 #include "d3d11/d3d11_impl_state_block.hpp"
 #include "opengl/opengl_impl_device.hpp"
 #include "opengl/opengl_impl_state_block.hpp"
-#endif
 
 void reshade::api::create_state_block(api::device *device, state_block *out_state_block)
 {
-#if defined(_WIN32)
 	switch (device->get_api())
 	{
 	case api::device_api::d3d9:
@@ -33,14 +31,9 @@ void reshade::api::create_state_block(api::device *device, state_block *out_stat
 		*out_state_block = { 0 };
 		break;
 	}
-#elif defined(__linux__)
-	(void)device;
-	*out_state_block = { 0 };
-#endif
 }
 void reshade::api::destroy_state_block(api::device *device, state_block state_block)
 {
-#if defined(_WIN32)
 	switch (device->get_api())
 	{
 	case api::device_api::d3d9:
@@ -56,15 +49,10 @@ void reshade::api::destroy_state_block(api::device *device, state_block state_bl
 		delete reinterpret_cast<opengl::state_block *>(state_block.handle);
 		break;
 	}
-#elif defined(__linux__)
-	(void)device;
-	(void)state_block;
-#endif
 }
 
 void reshade::api::apply_state(api::command_list *cmd_list, state_block state_block)
 {
-#if defined(_WIN32)
 	api::device *const device = cmd_list->get_device();
 
 	switch (device->get_api())
@@ -82,14 +70,9 @@ void reshade::api::apply_state(api::command_list *cmd_list, state_block state_bl
 		reinterpret_cast<opengl::state_block *>(state_block.handle)->apply();
 		break;
 	}
-#elif defined(__linux__)
-	(void)cmd_list;
-	(void)state_block;
-#endif
 }
 void reshade::api::capture_state(api::command_list *cmd_list, state_block state_block)
 {
-#if defined(_WIN32)
 	api::device *const device = cmd_list->get_device();
 
 	switch (device->get_api())
@@ -107,8 +90,21 @@ void reshade::api::capture_state(api::command_list *cmd_list, state_block state_
 		reinterpret_cast<opengl::state_block *>(state_block.handle)->capture();
 		break;
 	}
-#elif defined(__linux__)
-	(void)cmd_list;
-	(void)state_block;
-#endif
 }
+#else
+// Only D3D and OpenGL need to restore application state
+void reshade::api::create_state_block(api::device *, state_block *out_state_block)
+{
+	*out_state_block = { 0 };
+}
+void reshade::api::destroy_state_block(api::device *, state_block)
+{
+}
+
+void reshade::api::apply_state(api::command_list *, state_block)
+{
+}
+void reshade::api::capture_state(api::command_list *, state_block)
+{
+}
+#endif

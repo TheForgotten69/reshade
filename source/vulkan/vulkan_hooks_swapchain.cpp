@@ -10,9 +10,13 @@
 #include "vulkan_impl_type_convert.hpp"
 #include "vulkan_swapchain_override.hpp"
 #include "dll_log.hpp"
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 #include "runtime_manager.hpp"
-#include "input.hpp"
+#ifdef __linux__
+#include "linux/input.hpp"
+#endif
 #include "lockfree_linear_map.hpp"
 #include <algorithm> // std::fill_n, std::sort, std::unique
 #include <atomic>
@@ -20,7 +24,9 @@
 
 #define vk device_impl->_dispatch_table
 
+#ifdef _WIN32
 extern thread_local bool g_in_dxgi_runtime;
+#endif
 
 extern lockfree_linear_map<VkSurfaceKHR, vulkan_surface, 16> g_vulkan_surfaces;
 extern lockfree_linear_map<void *, reshade::vulkan::device_impl *, 8> g_vulkan_devices;
@@ -41,7 +47,7 @@ static void destroy_proxy_images(reshade::vulkan::device_impl *device_impl, resh
 	swapchain_impl->_proxy_srgb_images_initialized.clear();
 }
 
-static void retire_swapchain(reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *swapchain_impl)
+static void retire_swapchain(reshade::vulkan::device_impl *device_impl, reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *swapchain_impl)
 {
 	if (swapchain_impl == nullptr || swapchain_impl->_retired)
 		return;
@@ -53,9 +59,186 @@ static void retire_swapchain(reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHA
 	reshade::destroy_effect_runtime(swapchain_impl);
 	swapchain_impl->_runtime_destroyed = true;
 	swapchain_impl->_retired = true;
+
+	// The NVIDIA driver moves the images to the new swap chain, so have to clean them up before that is created
+	for (const VkImage image : swapchain_impl->_back_buffers)
+	{
+#if RESHADE_ADDON
+		destroy_default_view(device_impl, image);
+#endif
+		device_impl->unregister_object<VK_OBJECT_TYPE_IMAGE>(image);
+	}
+	swapchain_impl->_back_buffers.clear();
 }
 
-#if VK_KHR_swapchain
+static std::string format_to_string(VkFormat format)
+{
+	switch (format)
+	{
+	case VK_FORMAT_UNDEFINED:
+		return "VK_FORMAT_UNDEFINED";
+	case VK_FORMAT_R8G8B8A8_UNORM:
+		return "VK_FORMAT_R8G8B8A8_UNORM";
+	case VK_FORMAT_R8G8B8A8_SRGB:
+		return "VK_FORMAT_R8G8B8A8_SRGB";
+	case VK_FORMAT_B8G8R8A8_UNORM:
+		return "VK_FORMAT_B8G8R8A8_UNORM";
+	case VK_FORMAT_B8G8R8A8_SRGB:
+		return "VK_FORMAT_B8G8R8A8_SRGB";
+	case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+		return "VK_FORMAT_A2B10G10R10_UNORM_PACK32";
+	case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+		return "VK_FORMAT_A2R10G10B10_UNORM_PACK32";
+	case VK_FORMAT_R16G16B16A16_UNORM:
+		return "VK_FORMAT_R16G16B16A16_UNORM";
+	case VK_FORMAT_R16G16B16A16_SFLOAT:
+		return "VK_FORMAT_R16G16B16A16_SFLOAT";
+	default:
+		char temp_string[11];
+		return std::string(temp_string, std::snprintf(temp_string, std::size(temp_string), "%u", static_cast<unsigned int>(format)));
+	}
+}
+static std::string color_space_to_string(VkColorSpaceKHR color_space)
+{
+	switch (color_space)
+	{
+	case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+		return "VK_COLOR_SPACE_SRGB_NONLINEAR_KHR";
+#if VK_EXT_swapchain_colorspace
+	case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+		return "VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT";
+	case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
+		return "VK_COLOR_SPACE_BT2020_LINEAR_EXT";
+	case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+		return "VK_COLOR_SPACE_HDR10_ST2084_EXT";
+	case VK_COLOR_SPACE_HDR10_HLG_EXT:
+		return "VK_COLOR_SPACE_HDR10_HLG_EXT";
+#endif
+	default:
+		char temp_string[11];
+		return std::string(temp_string, std::snprintf(temp_string, std::size(temp_string), "%u", static_cast<unsigned int>(color_space)));
+	}
+}
+
+static void dump_and_modify_swapchain_desc(VkSwapchainCreateInfoKHR &create_info, [[maybe_unused]] HWND window = nullptr)
+{
+	reshade::log::message(reshade::log::level::info, "> Dumping swap chain description:");
+	reshade::log::message(reshade::log::level::info, "  +-----------------------------------------+-----------------------------------------+");
+	reshade::log::message(reshade::log::level::info, "  | Parameter                               | Value                                   |");
+	reshade::log::message(reshade::log::level::info, "  +-----------------------------------------+-----------------------------------------+");
+	reshade::log::message(reshade::log::level::info, "  | flags                                   |"                               " %-#39x |", static_cast<unsigned int>(create_info.flags));
+	reshade::log::message(reshade::log::level::info, "  | surface                                 |"                                " %-39p |", create_info.surface);
+	reshade::log::message(reshade::log::level::info, "  | minImageCount                           |"                                " %-39u |", create_info.minImageCount);
+	reshade::log::message(reshade::log::level::info, "  | imageFormat                             |"                                " %-39s |", format_to_string(create_info.imageFormat).c_str());
+	reshade::log::message(reshade::log::level::info, "  | imageColorSpace                         |"                                " %-39s |", color_space_to_string(create_info.imageColorSpace).c_str());
+	reshade::log::message(reshade::log::level::info, "  | imageExtent                             |"            " %-19u"            " %-19u |", create_info.imageExtent.width, create_info.imageExtent.height);
+	reshade::log::message(reshade::log::level::info, "  | imageArrayLayers                        |"                                " %-39u |", create_info.imageArrayLayers);
+	reshade::log::message(reshade::log::level::info, "  | imageUsage                              |"                               " %-#39x |", static_cast<unsigned int>(create_info.imageUsage));
+	reshade::log::message(reshade::log::level::info, "  | imageSharingMode                        |"                                " %-39d |", static_cast<int>(create_info.imageSharingMode));
+	reshade::log::message(reshade::log::level::info, "  | queueFamilyIndexCount                   |"                                " %-39u |", create_info.queueFamilyIndexCount);
+	reshade::log::message(reshade::log::level::info, "  | preTransform                            |"                               " %-#39x |", static_cast<unsigned int>(create_info.preTransform));
+	reshade::log::message(reshade::log::level::info, "  | compositeAlpha                          |"                               " %-#39x |", static_cast<unsigned int>(create_info.compositeAlpha));
+	reshade::log::message(reshade::log::level::info, "  | presentMode                             |"                                " %-39d |", static_cast<int>(create_info.presentMode));
+	reshade::log::message(reshade::log::level::info, "  | clipped                                 |"                                " %-39s |", create_info.clipped ? "true" : "false");
+	reshade::log::message(reshade::log::level::info, "  | oldSwapchain                            |"                                " %-39p |", create_info.oldSwapchain);
+	reshade::log::message(reshade::log::level::info, "  +-----------------------------------------+-----------------------------------------+");
+
+#if RESHADE_ADDON
+	reshade::api::swapchain_desc desc = {};
+	desc.back_buffer.type = reshade::api::resource_type::texture_2d;
+	desc.back_buffer.texture.width = create_info.imageExtent.width;
+	desc.back_buffer.texture.height = create_info.imageExtent.height;
+	assert(create_info.imageArrayLayers <= std::numeric_limits<uint16_t>::max());
+	desc.back_buffer.texture.depth_or_layers = static_cast<uint16_t>(create_info.imageArrayLayers);
+	desc.back_buffer.texture.levels = 1;
+	desc.back_buffer.texture.format = reshade::vulkan::convert_format(create_info.imageFormat);
+	desc.back_buffer.texture.samples = 1;
+	desc.back_buffer.heap = reshade::api::memory_heap::default_;
+	reshade::vulkan::convert_image_usage_flags_to_usage(create_info.imageUsage, desc.back_buffer.usage);
+
+	desc.back_buffer_count = create_info.minImageCount;
+	desc.present_mode = static_cast<uint32_t>(create_info.presentMode);
+	desc.present_flags = create_info.flags;
+	desc.color_space = reshade::vulkan::convert_color_space(create_info.imageColorSpace);
+
+#if VK_EXT_full_screen_exclusive
+	const auto fullscreen_info = find_in_structure_chain<VkSurfaceFullScreenExclusiveInfoEXT>(
+		create_info.pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
+	if (fullscreen_info != nullptr)
+	{
+		desc.fullscreen_state = fullscreen_info->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+	}
+#endif
+
+	if (reshade::invoke_addon_event<reshade::addon_event::create_swapchain>(reshade::api::device_api::vulkan, desc, window))
+	{
+		create_info.imageFormat = reshade::vulkan::convert_format(desc.back_buffer.texture.format);
+		if (desc.color_space != reshade::api::color_space::unknown)
+			create_info.imageColorSpace = reshade::vulkan::convert_color_space(desc.color_space);
+		create_info.imageExtent.width = desc.back_buffer.texture.width;
+		create_info.imageExtent.height = desc.back_buffer.texture.height;
+		create_info.imageArrayLayers = desc.back_buffer.texture.depth_or_layers;
+		reshade::vulkan::convert_usage_to_image_usage_flags(desc.back_buffer.usage, create_info.imageUsage);
+
+		create_info.minImageCount = desc.back_buffer_count;
+		create_info.presentMode = static_cast<VkPresentModeKHR>(desc.present_mode);
+		create_info.flags = static_cast<uint32_t>(desc.present_flags);
+
+		if (desc.sync_interval == 0)
+			create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+		else if (desc.sync_interval != UINT32_MAX)
+			create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+
+#if VK_EXT_full_screen_exclusive
+		if (fullscreen_info != nullptr)
+		{
+			if (desc.fullscreen_state)
+			{
+				if (fullscreen_info->fullScreenExclusive != VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT)
+					const_cast<VkSurfaceFullScreenExclusiveInfoEXT *>(fullscreen_info)->fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+			}
+			else
+			{
+				if (fullscreen_info->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT)
+					const_cast<VkSurfaceFullScreenExclusiveInfoEXT *>(fullscreen_info)->fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+			}
+		}
+#endif
+	}
+#endif
+}
+
+// Checks that the format and color space an add-on chose for the swap chain can be used with the surface, and reverts them to those requested by the application otherwise.
+// Returns whether they still differ, in which case the application has to render to proxy images instead.
+static bool validate_swapchain_override(reshade::vulkan::device_impl *device_impl, const VkSwapchainCreateInfoKHR &application_create_info, VkSwapchainCreateInfoKHR &create_info)
+{
+	if (create_info.imageFormat == application_create_info.imageFormat && create_info.imageColorSpace == application_create_info.imageColorSpace)
+		return false;
+
+	uint32_t num_formats = 0;
+	vk.GetPhysicalDeviceSurfaceFormatsKHR(device_impl->_physical_device, create_info.surface, &num_formats, nullptr);
+	std::vector<VkSurfaceFormatKHR> formats(num_formats);
+	if (num_formats == 0 || vk.GetPhysicalDeviceSurfaceFormatsKHR(device_impl->_physical_device, create_info.surface, &num_formats, formats.data()) < VK_SUCCESS)
+		num_formats = 0;
+
+	const bool supported = reshade::vulkan::surface_format_supported(formats.data(), num_formats, create_info.imageFormat, create_info.imageColorSpace);
+	// The application renders to proxy images in its own format, which are then decoded from sRGB while copying them to the swap chain
+	if (supported && (create_info.imageFormat == application_create_info.imageFormat || reshade::vulkan::proxy_blit_decodes_srgb(reshade::vulkan::convert_format(application_create_info.imageFormat))))
+	{
+		reshade::log::message(reshade::log::level::info, "Applying add-on swap chain override: format %d, color space %d.", static_cast<int>(create_info.imageFormat), static_cast<int>(create_info.imageColorSpace));
+		return true;
+	}
+
+	reshade::log::message(reshade::log::level::warning, "Add-on swap chain override (format %d, color space %d) %s; reverting to the application's (format %d, color space %d).",
+		static_cast<int>(create_info.imageFormat), static_cast<int>(create_info.imageColorSpace),
+		supported ? "cannot be fed from the application's format" : "is not supported by the surface",
+		static_cast<int>(application_create_info.imageFormat), static_cast<int>(application_create_info.imageColorSpace));
+
+	create_info.imageFormat = application_create_info.imageFormat;
+	create_info.imageColorSpace = application_create_info.imageColorSpace;
+	return false;
+}
+
 VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSwapchainKHR *pSwapchain)
 {
 	reshade::log::message(reshade::log::level::info, "Redirecting vkCreateSwapchainKHR(device = %p, pCreateInfo = %p, pAllocator = %p, pSwapchain = %p) ...", device, pCreateInfo, pAllocator, pSwapchain);
@@ -67,8 +250,16 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 
 	VkSwapchainCreateInfoKHR create_info = *pCreateInfo;
 
+	// Look up window handle from surface
+	const vulkan_surface surface_info = g_vulkan_surfaces.at(create_info.surface);
+	void *const hwnd = surface_info.window;
+
+	dump_and_modify_swapchain_desc(create_info, hwnd);
+
+	const bool use_proxy_images = validate_swapchain_override(device_impl, *pCreateInfo, create_info);
+
 	std::vector<VkFormat> format_list;
-	VkImageFormatListCreateInfo format_list_info;
+	VkImageFormatListCreateInfo format_list_info { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, create_info.pNext };
 	std::vector<uint32_t> queue_family_list;
 
 	// The application's format list is patched in place below (its chain cannot be copied generically), so restore it on return.
@@ -101,14 +292,17 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 		format_list.push_back(reshade::vulkan::convert_format(reshade::api::format_to_default_typed(reshade::vulkan::convert_format(create_info.imageFormat), 1)));
 
 		// Only have to make format mutable if they are actually different
-		if (format_list[0] != format_list[1])
+		const bool mutable_format = format_list[0] != format_list[1];
+		if (mutable_format)
 			create_info.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
 
 		// Patch the format list in the create info of the application
 		if (const auto existing_format_list_info = find_in_structure_chain<VkImageFormatListCreateInfo>(
 				pCreateInfo->pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO))
 		{
-			format_list.insert(format_list.end(), existing_format_list_info->pViewFormats, existing_format_list_info->pViewFormats + existing_format_list_info->viewFormatCount);
+			// Formats from the application may not be compatible if an add-on changed the format
+			if (create_info.imageFormat == pCreateInfo->imageFormat)
+				format_list.insert(format_list.end(), existing_format_list_info->pViewFormats, existing_format_list_info->pViewFormats + existing_format_list_info->viewFormatCount);
 
 			// Remove duplicates from the list (since the new formats may have already been added by the application)
 			std::sort(format_list.begin(), format_list.end());
@@ -121,10 +315,8 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 			application_format_list.info->viewFormatCount = static_cast<uint32_t>(format_list.size());
 			application_format_list.info->pViewFormats = format_list.data();
 		}
-		else if (format_list[0] != format_list[1])
+		else if (mutable_format)
 		{
-			format_list_info = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
-			format_list_info.pNext = create_info.pNext;
 			format_list_info.viewFormatCount = static_cast<uint32_t>(format_list.size());
 			format_list_info.pViewFormats = format_list.data();
 
@@ -147,239 +339,8 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 		}
 	}
 
-	// Dump swap chain description
-	{
-		const char *format_string = nullptr;
-		switch (create_info.imageFormat)
-		{
-		case VK_FORMAT_UNDEFINED:
-			format_string = "VK_FORMAT_UNDEFINED";
-			break;
-		case VK_FORMAT_R8G8B8A8_UNORM:
-			format_string = "VK_FORMAT_R8G8B8A8_UNORM";
-			break;
-		case VK_FORMAT_R8G8B8A8_SRGB:
-			format_string = "VK_FORMAT_R8G8B8A8_SRGB";
-			break;
-		case VK_FORMAT_B8G8R8A8_UNORM:
-			format_string = "VK_FORMAT_B8G8R8A8_UNORM";
-			break;
-		case VK_FORMAT_B8G8R8A8_SRGB:
-			format_string = "VK_FORMAT_B8G8R8A8_SRGB";
-			break;
-		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-			format_string = "VK_FORMAT_A2B10G10R10_UNORM_PACK32";
-			break;
-		case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-			format_string = "VK_FORMAT_A2R10G10B10_UNORM_PACK32";
-			break;
-		case VK_FORMAT_R16G16B16A16_UNORM:
-			format_string = "VK_FORMAT_R16G16B16A16_UNORM";
-			break;
-		case VK_FORMAT_R16G16B16A16_SFLOAT:
-			format_string = "VK_FORMAT_R16G16B16A16_SFLOAT";
-			break;
-		}
-
-		const char *color_space_string = nullptr;
-		switch (create_info.imageColorSpace)
-		{
-		case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
-			color_space_string = "VK_COLOR_SPACE_SRGB_NONLINEAR_KHR";
-			break;
-#if VK_EXT_swapchain_colorspace
-		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
-			color_space_string = "VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT";
-			break;
-		case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
-			color_space_string = "VK_COLOR_SPACE_BT2020_LINEAR_EXT";
-			break;
-		case VK_COLOR_SPACE_HDR10_ST2084_EXT:
-			color_space_string = "VK_COLOR_SPACE_HDR10_ST2084_EXT";
-			break;
-		case VK_COLOR_SPACE_HDR10_HLG_EXT:
-			color_space_string = "VK_COLOR_SPACE_HDR10_HLG_EXT";
-			break;
-#endif
-		}
-
-		reshade::log::message(reshade::log::level::info, "> Dumping swap chain description:");
-		reshade::log::message(reshade::log::level::info, "  +-----------------------------------------+-----------------------------------------+");
-		reshade::log::message(reshade::log::level::info, "  | Parameter                               | Value                                   |");
-		reshade::log::message(reshade::log::level::info, "  +-----------------------------------------+-----------------------------------------+");
-		reshade::log::message(reshade::log::level::info, "  | flags                                   |"                               " %-#39x |", static_cast<unsigned int>(create_info.flags));
-		reshade::log::message(reshade::log::level::info, "  | surface                                 |"                                " %-39p |", create_info.surface);
-		reshade::log::message(reshade::log::level::info, "  | minImageCount                           |"                                " %-39u |", create_info.minImageCount);
-		if (format_string != nullptr)
-		reshade::log::message(reshade::log::level::info, "  | imageFormat                             |"                                " %-39s |", format_string);
-		else
-		reshade::log::message(reshade::log::level::info, "  | imageFormat                             |"                                " %-39d |", static_cast<int>(create_info.imageFormat));
-		if (color_space_string != nullptr)
-		reshade::log::message(reshade::log::level::info, "  | imageColorSpace                         |"                                " %-39s |", color_space_string);
-		else
-		reshade::log::message(reshade::log::level::info, "  | imageColorSpace                         |"                                " %-39d |", static_cast<int>(create_info.imageColorSpace));
-		reshade::log::message(reshade::log::level::info, "  | imageExtent                             |"            " %-19u"            " %-19u |", create_info.imageExtent.width, create_info.imageExtent.height);
-		reshade::log::message(reshade::log::level::info, "  | imageArrayLayers                        |"                                " %-39u |", create_info.imageArrayLayers);
-		reshade::log::message(reshade::log::level::info, "  | imageUsage                              |"                               " %-#39x |", static_cast<unsigned int>(create_info.imageUsage));
-		reshade::log::message(reshade::log::level::info, "  | imageSharingMode                        |"                                " %-39d |", static_cast<int>(create_info.imageSharingMode));
-		reshade::log::message(reshade::log::level::info, "  | queueFamilyIndexCount                   |"                                " %-39u |", create_info.queueFamilyIndexCount);
-		reshade::log::message(reshade::log::level::info, "  | preTransform                            |"                               " %-#39x |", static_cast<unsigned int>(create_info.preTransform));
-		reshade::log::message(reshade::log::level::info, "  | compositeAlpha                          |"                               " %-#39x |", static_cast<unsigned int>(create_info.compositeAlpha));
-		reshade::log::message(reshade::log::level::info, "  | presentMode                             |"                                " %-39d |", static_cast<int>(create_info.presentMode));
-		reshade::log::message(reshade::log::level::info, "  | clipped                                 |"                                " %-39s |", create_info.clipped ? "true" : "false");
-		reshade::log::message(reshade::log::level::info, "  | oldSwapchain                            |"                                " %-39p |", create_info.oldSwapchain);
-		reshade::log::message(reshade::log::level::info, "  +-----------------------------------------+-----------------------------------------+");
-	}
-
-	// Look up window handle from surface
-	const vulkan_surface surface_info = g_vulkan_surfaces.at(create_info.surface);
-	void *const hwnd = surface_info.window;
-	const VkSwapchainCreateInfoKHR application_create_info = create_info;
-	bool use_proxy_images = false;
-
-#if RESHADE_ADDON
-	reshade::api::swapchain_desc desc = {};
-	desc.back_buffer.type = reshade::api::resource_type::texture_2d;
-	desc.back_buffer.texture.width = create_info.imageExtent.width;
-	desc.back_buffer.texture.height = create_info.imageExtent.height;
-	assert(create_info.imageArrayLayers <= std::numeric_limits<uint16_t>::max());
-	desc.back_buffer.texture.depth_or_layers = static_cast<uint16_t>(create_info.imageArrayLayers);
-	desc.back_buffer.texture.levels = 1;
-	desc.back_buffer.texture.format = reshade::vulkan::convert_format(create_info.imageFormat);
-	desc.back_buffer.texture.samples = 1;
-	desc.back_buffer.heap = reshade::api::memory_heap::default_;
-	reshade::vulkan::convert_image_usage_flags_to_usage(create_info.imageUsage, desc.back_buffer.usage);
-
-	desc.back_buffer_count = create_info.minImageCount;
-	desc.present_mode = static_cast<uint32_t>(create_info.presentMode);
-	desc.present_flags = create_info.flags;
-	desc.sync_interval = create_info.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? 0 : UINT32_MAX;
-	desc.color_space = reshade::vulkan::convert_color_space(create_info.imageColorSpace);
-
-#if VK_EXT_full_screen_exclusive
-	// Optionally change fullscreen state
-	VkSurfaceFullScreenExclusiveInfoEXT fullscreen_info;
-	if (const auto existing_fullscreen_info = find_in_structure_chain<VkSurfaceFullScreenExclusiveInfoEXT>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT))
-	{
-		fullscreen_info = *existing_fullscreen_info;
-
-		desc.fullscreen_state = existing_fullscreen_info->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
-	}
-	else
-	{
-		fullscreen_info = { VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT, const_cast<void *>(create_info.pNext) };
-		fullscreen_info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT;
-	}
-#endif
-
-	if (reshade::invoke_addon_event<reshade::addon_event::create_swapchain>(reshade::api::device_api::vulkan, desc, hwnd))
-	{
-		const reshade::api::format application_format = reshade::vulkan::convert_format(pCreateInfo->imageFormat);
-		const reshade::api::color_space application_color_space = reshade::vulkan::convert_color_space(pCreateInfo->imageColorSpace);
-		const bool format_changed = desc.back_buffer.texture.format != application_format;
-
-		if (format_changed || desc.color_space != application_color_space)
-		{
-			const VkFormat override_format = reshade::vulkan::convert_format(desc.back_buffer.texture.format);
-			const VkColorSpaceKHR override_color_space = reshade::vulkan::convert_color_space(desc.color_space);
-
-			std::vector<VkSurfaceFormatKHR> surface_formats;
-			uint32_t num_surface_formats = 0;
-			if (vk.GetPhysicalDeviceSurfaceFormatsKHR(device_impl->_physical_device, create_info.surface, &num_surface_formats, nullptr) >= VK_SUCCESS && num_surface_formats != 0)
-			{
-				surface_formats.resize(num_surface_formats);
-				if (vk.GetPhysicalDeviceSurfaceFormatsKHR(device_impl->_physical_device, create_info.surface, &num_surface_formats, surface_formats.data()) < VK_SUCCESS)
-					num_surface_formats = 0;
-				surface_formats.resize(num_surface_formats);
-			}
-
-			bool revert = false;
-			if (!reshade::vulkan::surface_format_supported(surface_formats.data(), static_cast<uint32_t>(surface_formats.size()), override_format, override_color_space))
-			{
-				revert = true;
-				reshade::log::message(reshade::log::level::warning, "Add-on swap chain override (format %d, color space %d) is not supported by the surface; reverting to the application's (format %d, color space %d).",
-					static_cast<int>(override_format), static_cast<int>(override_color_space), static_cast<int>(pCreateInfo->imageFormat), static_cast<int>(pCreateInfo->imageColorSpace));
-			}
-			else if (format_changed && !reshade::vulkan::proxy_blit_decodes_srgb(application_format))
-			{
-				revert = true;
-				reshade::log::message(reshade::log::level::warning, "Add-on swap chain format override (format %d) cannot be fed from application format %d through the sRGB proxy blit; reverting to the application's format and color space.",
-					static_cast<int>(override_format), static_cast<int>(pCreateInfo->imageFormat));
-			}
-			else
-			{
-				reshade::log::message(reshade::log::level::info, "Applying add-on swap chain override: format %d, color space %d.",
-					static_cast<int>(override_format), static_cast<int>(override_color_space));
-			}
-
-			if (revert)
-			{
-				desc.back_buffer.texture.format = application_format;
-				desc.color_space = application_color_space;
-			}
-		}
-
-		use_proxy_images =
-			desc.back_buffer.texture.format != application_format || desc.color_space != application_color_space;
-
-		create_info.imageFormat = reshade::vulkan::convert_format(desc.back_buffer.texture.format);
-		create_info.imageColorSpace = reshade::vulkan::convert_color_space(desc.color_space);
-		create_info.imageExtent.width = desc.back_buffer.texture.width;
-		create_info.imageExtent.height = desc.back_buffer.texture.height;
-		create_info.imageArrayLayers = desc.back_buffer.texture.depth_or_layers;
-		reshade::vulkan::convert_usage_to_image_usage_flags(desc.back_buffer.usage, create_info.imageUsage);
-
-		create_info.minImageCount = desc.back_buffer_count;
-		create_info.presentMode = static_cast<VkPresentModeKHR>(desc.present_mode);
-		create_info.flags = static_cast<uint32_t>(desc.present_flags);
-
-#if VK_EXT_full_screen_exclusive
-		if (desc.fullscreen_state)
-		{
-			if (fullscreen_info.fullScreenExclusive != VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT)
-			{
-				fullscreen_info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
-
-				create_info.pNext = &fullscreen_info;
-			}
-		}
-		else
-		{
-			if (fullscreen_info.fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT)
-			{
-				fullscreen_info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT;
-
-				create_info.pNext = &fullscreen_info;
-			}
-		}
-#endif
-
-		if (desc.sync_interval == 0)
-			create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-
-		// Remove format list info if format was overridden
-		if (const auto existing_format_list_info = find_in_structure_chain<VkImageFormatListCreateInfo>(
-				create_info.pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO))
-		{
-			if (!reshade::vulkan::view_format_list_contains(existing_format_list_info->pViewFormats, existing_format_list_info->viewFormatCount, create_info.imageFormat))
-			{
-				const auto format_list_to_patch = const_cast<VkImageFormatListCreateInfo *>(existing_format_list_info);
-				if (format_list_to_patch != &format_list_info && application_format_list.info == nullptr)
-				{
-					application_format_list.info = format_list_to_patch;
-					application_format_list.view_format_count = format_list_to_patch->viewFormatCount;
-					application_format_list.view_formats = format_list_to_patch->pViewFormats;
-				}
-
-				format_list_to_patch->viewFormatCount = 0;
-
-				// Without a view format list the mutable-format bit would be invalid for the overridden format (VUID-VkSwapchainCreateInfoKHR-pNext-04099).
-				create_info.flags &= ~static_cast<VkSwapchainCreateFlagsKHR>(VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR);
-			}
-		}
-	}
-#endif
+	// Ensure all swap chain images have their memory bound immediately, since default views are created for them below
+	create_info.flags &= ~VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR;
 
 	if (use_proxy_images)
 	{
@@ -387,16 +348,19 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 		reshade::log::message(reshade::log::level::info, "Using Vulkan proxy swapchain images to preserve the application's render format.");
 	}
 
-	reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *old_swapchain_impl = nullptr;
+	// The old swap chain is retired even if creation of the new one fails
 	if (create_info.oldSwapchain != VK_NULL_HANDLE)
-		old_swapchain_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(create_info.oldSwapchain);
+		retire_swapchain(device_impl, device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(create_info.oldSwapchain));
 
+#ifdef _WIN32
 	assert(!g_in_dxgi_runtime);
 	g_in_dxgi_runtime = true;
+#endif
 	const VkResult result = trampoline(device, &create_info, pAllocator, pSwapchain);
+#ifdef _WIN32
 	g_in_dxgi_runtime = false;
+#endif
 
-	retire_swapchain(old_swapchain_impl);
 	if (result < VK_SUCCESS)
 	{
 		reshade::log::message(reshade::log::level::warning, "vkCreateSwapchainKHR failed with error code %d.", static_cast<int>(result));
@@ -419,16 +383,16 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 	device_impl->register_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR>(swapchain_impl->_orig, swapchain_impl);
 	reshade::log::message(reshade::log::level::info, "Swapchain: handle=%p surface=%p oldSwapchain=%p extent=%ux%u presentMode=%d.", *pSwapchain, create_info.surface, create_info.oldSwapchain, create_info.imageExtent.width, create_info.imageExtent.height, static_cast<int>(create_info.presentMode));
 
-	// Get back buffer images of new swap chain
+	// Get back buffer images of the new swap chain
 	uint32_t num_images = 0;
 	vk.GetSwapchainImagesKHR(device, swapchain_impl->_orig, &num_images, nullptr);
-	temp_mem<VkImage, 3> swapchain_images(num_images);
-	vk.GetSwapchainImagesKHR(device, swapchain_impl->_orig, &num_images, swapchain_images.p);
+	swapchain_impl->_back_buffers.resize(num_images);
+	vk.GetSwapchainImagesKHR(device, swapchain_impl->_orig, &num_images, swapchain_impl->_back_buffers.data());
 
-	// Add swap chain images to the image list
+	// Register swap chain images
 	for (uint32_t i = 0; i < num_images; ++i)
 	{
-		reshade::vulkan::object_data<VK_OBJECT_TYPE_IMAGE> &image_data = *device_impl->register_object<VK_OBJECT_TYPE_IMAGE>(swapchain_images[i]);
+		reshade::vulkan::object_data<VK_OBJECT_TYPE_IMAGE> &image_data = *device_impl->register_object<VK_OBJECT_TYPE_IMAGE>(swapchain_impl->_back_buffers[i]);
 		image_data.create_info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 		image_data.create_info.imageType = VK_IMAGE_TYPE_2D;
 		image_data.create_info.format = create_info.imageFormat;
@@ -455,15 +419,15 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 	{
 		reshade::api::resource_desc proxy_desc = {};
 		proxy_desc.type = reshade::api::resource_type::texture_2d;
-		proxy_desc.texture.width = application_create_info.imageExtent.width;
-		proxy_desc.texture.height = application_create_info.imageExtent.height;
-		assert(application_create_info.imageArrayLayers <= std::numeric_limits<uint16_t>::max());
-		proxy_desc.texture.depth_or_layers = static_cast<uint16_t>(application_create_info.imageArrayLayers);
+		proxy_desc.texture.width = pCreateInfo->imageExtent.width;
+		proxy_desc.texture.height = pCreateInfo->imageExtent.height;
+		assert(pCreateInfo->imageArrayLayers <= std::numeric_limits<uint16_t>::max());
+		proxy_desc.texture.depth_or_layers = static_cast<uint16_t>(pCreateInfo->imageArrayLayers);
 		proxy_desc.texture.levels = 1;
-		proxy_desc.texture.format = reshade::vulkan::convert_format(application_create_info.imageFormat);
+		proxy_desc.texture.format = reshade::vulkan::convert_format(pCreateInfo->imageFormat);
 		proxy_desc.texture.samples = 1;
 		proxy_desc.heap = reshade::api::memory_heap::default_;
-		reshade::vulkan::convert_image_usage_flags_to_usage(application_create_info.imageUsage, proxy_desc.usage);
+		reshade::vulkan::convert_image_usage_flags_to_usage(pCreateInfo->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, proxy_desc.usage);
 		proxy_desc.usage |= reshade::api::resource_usage::copy_source;
 
 		reshade::api::resource_desc srgb_desc = proxy_desc;
@@ -497,16 +461,18 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 
 	// Create default views for swap chain images (do this after the 'init_swapchain' event, so that the images are known to add-ons)
 	for (uint32_t i = 0; i < num_images; ++i)
-		create_default_view(device_impl, swapchain_images[i]);
+		create_default_view(device_impl, swapchain_impl->_back_buffers[i]);
 
 #if VK_EXT_full_screen_exclusive
-	if (fullscreen_info.fullScreenExclusive != VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT)
+	const auto fullscreen_info = find_in_structure_chain<VkSurfaceFullScreenExclusiveInfoEXT>(
+		create_info.pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
+	if (fullscreen_info != nullptr && fullscreen_info->fullScreenExclusive != VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT)
 	{
 		if (const auto fullscreen_win32_info = find_in_structure_chain<VkSurfaceFullScreenExclusiveWin32InfoEXT>(
 				create_info.pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT))
 			swapchain_impl->hmonitor = fullscreen_win32_info->hmonitor;
 
-		reshade::invoke_addon_event<reshade::addon_event::set_fullscreen_state>(swapchain_impl, fullscreen_info.fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT, swapchain_impl->hmonitor);
+		reshade::invoke_addon_event<reshade::addon_event::set_fullscreen_state>(swapchain_impl, fullscreen_info->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT, swapchain_impl->hmonitor);
 	}
 #endif
 #endif
@@ -528,7 +494,6 @@ void     VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapch
 	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(device));
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(DestroySwapchainKHR, device_impl);
 
-	// Remove swap chain from global list
 	reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *const swapchain_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(swapchain);
 	if (swapchain_impl != nullptr)
 	{
@@ -543,22 +508,16 @@ void     VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapch
 			swapchain_impl->_runtime_destroyed = true;
 		}
 
-		uint32_t num_images = 0;
-		vk.GetSwapchainImagesKHR(device, swapchain, &num_images, nullptr);
-		temp_mem<VkImage, 3> swapchain_images(num_images);
-		vk.GetSwapchainImagesKHR(device, swapchain, &num_images, swapchain_images.p);
-
 		destroy_proxy_images(device_impl, swapchain_impl);
 
-		for (uint32_t i = 0; i < num_images; ++i)
+		for (const VkImage image : swapchain_impl->_back_buffers)
 		{
 #if RESHADE_ADDON
-			destroy_default_view(device_impl, swapchain_images[i]);
+			destroy_default_view(device_impl, image);
 #endif
 
-			device_impl->unregister_object<VK_OBJECT_TYPE_IMAGE>(swapchain_images[i]);
+			device_impl->unregister_object<VK_OBJECT_TYPE_IMAGE>(image);
 		}
-
 	}
 
 	device_impl->unregister_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, false>(swapchain);
@@ -616,8 +575,8 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 	else
 		queue_impl->_mutex.lock();
 
-	temp_mem<VkPipelineStageFlags> wait_stages(present_info.waitSemaphoreCount);
-	std::fill_n(wait_stages.p, present_info.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+	temp_mem<VkPipelineStageFlags> wait_stages(std::max(1u, present_info.waitSemaphoreCount));
+	std::fill_n(wait_stages.p, std::max(1u, present_info.waitSemaphoreCount), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 
 	VkSubmitInfo submit_info { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	submit_info.waitSemaphoreCount = present_info.waitSemaphoreCount;
@@ -630,12 +589,7 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 	{
 		reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_KHR> *const swapchain_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_SWAPCHAIN_KHR, true>(pPresentInfo->pSwapchains[i]);
 		if (swapchain_impl == nullptr || swapchain_impl->_retired)
-		{
-			static std::atomic_uint skipped_retired_present_count = 0;
-			if (skipped_retired_present_count.fetch_add(1, std::memory_order_relaxed) < 8)
-				reshade::log::message(reshade::log::level::warning, "Skipping ReShade processing for untracked or retired Vulkan swapchain %p.", pPresentInfo->pSwapchains[i]);
 			continue;
-		}
 
 		// 'vkAcquireNextImageKHR' may be called for the next frame before this frame was presented (e.g. in DOOM Eternal), so correct swap index must be obtained from the present info
 		swapchain_impl->_swap_index = pPresentInfo->pImageIndices[i];
@@ -671,12 +625,32 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 		}
 
 #if RESHADE_ADDON
+#if VK_KHR_display_swapchain
+		reshade::api::rect source_rect, dest_rect;
+
+		const auto display_present_info = find_in_structure_chain<VkDisplayPresentInfoKHR>(pPresentInfo->pNext, VK_STRUCTURE_TYPE_DISPLAY_PRESENT_INFO_KHR);
+		if (display_present_info != nullptr)
+		{
+			source_rect = {
+				display_present_info->srcRect.offset.x,
+				display_present_info->srcRect.offset.y,
+				display_present_info->srcRect.offset.x + static_cast<int32_t>(display_present_info->srcRect.extent.width),
+				display_present_info->srcRect.offset.y + static_cast<int32_t>(display_present_info->srcRect.extent.height)
+			};
+			dest_rect = {
+				display_present_info->dstRect.offset.x,
+				display_present_info->dstRect.offset.y,
+				display_present_info->dstRect.offset.x + static_cast<int32_t>(display_present_info->dstRect.extent.width),
+				display_present_info->dstRect.offset.y + static_cast<int32_t>(display_present_info->dstRect.extent.height)
+			};
+		}
+#endif
 #if VK_KHR_incremental_present
 		uint32_t dirty_rect_count = 0;
 		temp_mem<reshade::api::rect, 16> dirty_rects;
 
 		const auto present_regions = find_in_structure_chain<VkPresentRegionsKHR>(pPresentInfo->pNext, VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR);
-		if (present_regions != nullptr)
+		if (present_regions != nullptr && present_regions->pRegions != nullptr)
 		{
 			assert(present_regions->swapchainCount == pPresentInfo->swapchainCount);
 
@@ -698,35 +672,13 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 		}
 #endif
 
-#if VK_KHR_display_swapchain
-		reshade::api::rect source_rect, dest_rect;
-
-		const auto display_present_info = find_in_structure_chain<VkDisplayPresentInfoKHR>(pPresentInfo->pNext, VK_STRUCTURE_TYPE_DISPLAY_PRESENT_INFO_KHR);
-		if (display_present_info != nullptr)
-		{
-			source_rect = {
-				display_present_info->srcRect.offset.x,
-				display_present_info->srcRect.offset.y,
-				display_present_info->srcRect.offset.x + static_cast<int32_t>(display_present_info->srcRect.extent.width),
-				display_present_info->srcRect.offset.y + static_cast<int32_t>(display_present_info->srcRect.extent.height)
-			};
-			dest_rect = {
-				display_present_info->dstRect.offset.x,
-				display_present_info->dstRect.offset.y,
-				display_present_info->dstRect.offset.x + static_cast<int32_t>(display_present_info->dstRect.extent.width),
-				display_present_info->dstRect.offset.y + static_cast<int32_t>(display_present_info->dstRect.extent.height)
-			};
-		}
-
 		reshade::invoke_addon_event<reshade::addon_event::present>(
 			queue_impl,
 			swapchain_impl,
+#if VK_KHR_display_swapchain
 			display_present_info != nullptr ? &source_rect : nullptr,
 			display_present_info != nullptr ? &dest_rect : nullptr,
 #else
-		reshade::invoke_addon_event<reshade::addon_event::present>(
-			queue_impl,
-			swapchain_impl,
 			nullptr,
 			nullptr,
 #endif
@@ -750,11 +702,11 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 		// If the application is presenting with a different queue than rendering, synchronize these two queues
 		if (present_from_secondary_queue)
 		{
-			if (const auto present_config = find_in_structure_chain<VkBaseInStructure>(
-					pPresentInfo, static_cast<VkStructureType>(1000613000) /* VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV */))
+#if VK_NV_present_metering
+			if (const auto present_config = find_in_structure_chain<VkSetPresentConfigNV>(
+					pPresentInfo, VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV))
 			{
-				assert(queue_impl->present_batch <= 1);
-				queue_impl->present_batch = *reinterpret_cast<const uint32_t *>(present_config + 1);
+				queue_impl->present_batch = present_config->numFramesPerBatch;
 			}
 			else if (queue_impl->present_batch > 1)
 			{
@@ -771,9 +723,12 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 					submit_info.pSignalSemaphores = nullptr;
 				}
 			}
-			else if (submit_info.pWaitSemaphores == present_info.pWaitSemaphores)
+			else
+#endif
+			if (submit_info.waitSemaphoreCount == 0 || submit_info.pWaitSemaphores == present_info.pWaitSemaphores)
 			{
 				// Games doing present from compute may process the swap chain image on the compute queue before presenting, so ensure this work has completed before executing work on the graphics queue
+				// Some games do so without passing any semaphores to wait on, relying on implicit ordering on the present queue instead, so always signal a semaphore there
 				queue_impl->wait_and_signal(&submit_info);
 			}
 
@@ -788,10 +743,14 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 	}
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(QueuePresentKHR, device_impl);
+#ifdef _WIN32
 	assert(!g_in_dxgi_runtime);
 	g_in_dxgi_runtime = true;
+#endif
 	const VkResult result = trampoline(queue, &present_info);
+#ifdef _WIN32
 	g_in_dxgi_runtime = false;
+#endif
 
 #if RESHADE_ADDON
 	if (result >= VK_SUCCESS && reshade::has_addon_event<reshade::addon_event::finish_present>())
@@ -810,7 +769,6 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPr
 
 	return result;
 }
-#endif
 
 #if VK_EXT_full_screen_exclusive
 VkResult VKAPI_CALL vkAcquireFullScreenExclusiveModeEXT(VkDevice device, VkSwapchainKHR swapchain)

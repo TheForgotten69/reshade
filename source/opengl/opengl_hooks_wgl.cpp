@@ -10,7 +10,9 @@
 #include "opengl_hooks.hpp"
 #include "dll_log.hpp"
 #include "hook_manager.hpp"
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 #include "runtime_manager.hpp"
 #include <shared_mutex>
 #include <unordered_map>
@@ -256,12 +258,19 @@ public:
 		}
 
 		// Ensure effect runtime references the same context as this swap chain
-		if (g_opengl_context != _last_context || _init_effect_runtime)
+		if (g_opengl_context != _last_context)
+		{
+			reshade::reset_effect_runtime(this);
+			reshade::destroy_effect_runtime(this);
+
+			_last_context = g_opengl_context;
+			_init_effect_runtime = true;
+		}
+		if (_init_effect_runtime)
 		{
 			reshade::create_effect_runtime(this, _last_context);
 			reshade::init_effect_runtime(this);
 
-			_last_context = g_opengl_context;
 			_init_effect_runtime = false;
 		}
 
@@ -540,13 +549,6 @@ extern "C" BOOL  WINAPI wglSetPixelFormat(HDC hdc, int iPixelFormat, const PIXEL
 
 	desc.present_flags = pfd.dwFlags;
 
-	const auto wglSwapIntervalEXT = reinterpret_cast<BOOL(WINAPI *)(int interval)>(reshade::hooks::call(wglGetProcAddress)("wglSwapIntervalEXT"));
-	const auto wglGetSwapIntervalEXT = reinterpret_cast<int(WINAPI *)()>(reshade::hooks::call(wglGetProcAddress)("wglGetSwapIntervalEXT"));
-	if (wglGetSwapIntervalEXT != nullptr)
-	{
-		desc.sync_interval = wglGetSwapIntervalEXT();
-	}
-
 	if (reshade::invoke_addon_event<reshade::addon_event::create_swapchain>(reshade::api::device_api::opengl, desc, hwnd))
 	{
 		reshade::opengl::convert_pixel_format(desc.back_buffer.texture.format, pfd);
@@ -618,10 +620,7 @@ extern "C" BOOL  WINAPI wglSetPixelFormat(HDC hdc, int iPixelFormat, const PIXEL
 			}
 		}
 
-		if (wglSwapIntervalEXT != nullptr && desc.sync_interval != UINT32_MAX)
-		{
-			wglSwapIntervalEXT(static_cast<int>(desc.sync_interval));
-		}
+		// The swap interval is a property of the render context, which does not yet exist at this point, so cannot use 'wglSwapIntervalEXT' here
 	}
 
 	// This is not great, since it will mean add-ons are loaded/unloaded multiple times, but otherwise they will never be unloaded
@@ -722,13 +721,13 @@ HGLRC            WINAPI wglCreateContextAttribsARB(HDC hdc, HGLRC hShareContext,
 		"Redirecting wglCreateContextAttribsARB(hdc = %p, hShareContext = %p, piAttribList = %p) ...",
 		hdc, hShareContext, piAttribList);
 
-	int attribs[8 * 2] = {};
-	int i = 0, major = 1, minor = 0, flags = 0, compatibility = false;
+	std::vector<int> attribs;
+	int major = 1, minor = 0, flags = 0, compatibility = false;
 
-	for (const int *attrib = piAttribList; attrib != nullptr && *attrib != 0 && i < 5 * 2; attrib += 2)
+	for (const int *attrib = piAttribList; attrib != nullptr && *attrib != 0; attrib += 2)
 	{
-		attribs[i++] = attrib[0];
-		attribs[i++] = attrib[1];
+		attribs.push_back(attrib[0]);
+		attribs.push_back(attrib[1]);
 
 		switch (attrib[0])
 		{
@@ -762,16 +761,7 @@ HGLRC            WINAPI wglCreateContextAttribsARB(HDC hdc, HGLRC hShareContext,
 
 	if (major < 3 || (major == 3 && minor < 2))
 		compatibility = true;
-
-#ifndef NDEBUG
-	flags |= WGL_CONTEXT_DEBUG_BIT_ARB;
-#endif
-
-	// This works because the specs specifically notes that "If an attribute is specified more than once, then the last value specified is used."
-	attribs[i++] = WGL_CONTEXT_FLAGS_ARB;
-	attribs[i++] = flags;
-	attribs[i++] = WGL_CONTEXT_PROFILE_MASK_ARB;
-	attribs[i++] = compatibility ? WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB : WGL_CONTEXT_CORE_PROFILE_BIT_ARB;
+	const bool legacy_context = compatibility;
 
 	reshade::log::message(reshade::log::level::info, "Requesting %s OpenGL context for version %d.%d.", compatibility ? "compatibility" : "core", major, minor);
 
@@ -779,24 +769,29 @@ HGLRC            WINAPI wglCreateContextAttribsARB(HDC hdc, HGLRC hShareContext,
 	{
 		reshade::log::message(reshade::log::level::info, "> Replacing requested version with 4.3.");
 
-		for (int k = 0; k < i; k += 2)
-		{
-			switch (attribs[k])
-			{
-			case WGL_CONTEXT_MAJOR_VERSION_ARB:
-				attribs[k + 1] = 4;
-				break;
-			case WGL_CONTEXT_MINOR_VERSION_ARB:
-				attribs[k + 1] = 3;
-				break;
-			case WGL_CONTEXT_PROFILE_MASK_ARB:
-				attribs[k + 1] = WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB;
-				break;
-			}
-		}
+		major = 4;
+		minor = 3;
+		compatibility = true;
 	}
 
-	const HGLRC hglrc = reshade::hooks::call(wglCreateContextAttribsARB)(hdc, hShareContext, reinterpret_cast<const int *>(attribs));
+#ifndef NDEBUG
+	flags |= WGL_CONTEXT_DEBUG_BIT_ARB;
+#endif
+
+	// This works because the specs specifically notes that "If an attribute is specified more than once, then the last value specified is used."
+	attribs.push_back(WGL_CONTEXT_MAJOR_VERSION_ARB);
+	attribs.push_back(major);
+	attribs.push_back(WGL_CONTEXT_MINOR_VERSION_ARB);
+	attribs.push_back(minor);
+	attribs.push_back(WGL_CONTEXT_FLAGS_ARB);
+	attribs.push_back(flags);
+	attribs.push_back(WGL_CONTEXT_PROFILE_MASK_ARB);
+	attribs.push_back(compatibility ? WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB : WGL_CONTEXT_CORE_PROFILE_BIT_ARB);
+
+	// Terminate attribute list
+	attribs.push_back(0);
+
+	const HGLRC hglrc = reshade::hooks::call(wglCreateContextAttribsARB)(hdc, hShareContext, attribs.data());
 	if (hglrc == nullptr)
 	{
 		reshade::log::message(reshade::log::level::warning, "wglCreateContextAttribsARB failed with error code %lu.", GetLastError() & 0xFFFF);
@@ -805,21 +800,14 @@ HGLRC            WINAPI wglCreateContextAttribsARB(HDC hdc, HGLRC hShareContext,
 
 	{ const std::unique_lock<std::shared_mutex> lock(s_global_mutex);
 
-		if (compatibility)
+		if (legacy_context)
 			s_legacy_contexts.emplace(hglrc);
 
+		// Find the root share context
+		for (auto it = s_shared_contexts.find(hShareContext); it != s_shared_contexts.end() && it->second != nullptr; it = s_shared_contexts.find(hShareContext))
+			hShareContext = it->second;
+
 		s_shared_contexts[hglrc] = hShareContext;
-
-		if (hShareContext != nullptr)
-		{
-			// Find the root share context
-			auto it = s_shared_contexts.find(hShareContext);
-
-			while (it != s_shared_contexts.end() && it->second != nullptr)
-			{
-				it = s_shared_contexts.find(s_shared_contexts.at(hglrc) = it->second);
-			}
-		}
 	}
 
 #if RESHADE_VERBOSE_LOG
@@ -869,20 +857,20 @@ extern "C" BOOL  WINAPI wglDeleteContext(HGLRC hglrc)
 
 			// Set the render context current so its resources can be cleaned up
 			bool hglrc_is_current = true;
-			HWND dummy_window_handle = nullptr;
+			std::pair<HWND, HDC> dummy_window_handle = {};
 
 			const HDC prev_hdc = wglGetCurrentDC();
 			const HGLRC prev_hglrc = wglGetCurrentContext();
 
-			if (prev_hglrc != hglrc && !(prev_hglrc != nullptr && prev_hglrc == s_shared_contexts.at(hglrc)))
+			if (prev_hglrc != hglrc)
 			{
 				// In case the original was destroyed already, create a dummy window to get a valid context
-				dummy_window_handle = CreateWindow(TEXT("STATIC"), nullptr, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, 0);
-				const HDC hdc = GetDC(dummy_window_handle);
+				dummy_window_handle.first = CreateWindow(TEXT("STATIC"), nullptr, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, 0);
+				dummy_window_handle.second = GetDC(dummy_window_handle.first);
 				const PIXELFORMATDESCRIPTOR dummy_pfd = { sizeof(dummy_pfd), 1, PFD_DOUBLEBUFFER | PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL };
-				reshade::hooks::call(wglSetPixelFormat)(hdc, device->get_pixel_format(), &dummy_pfd);
+				reshade::hooks::call(wglSetPixelFormat)(dummy_window_handle.second, device->get_pixel_format(), &dummy_pfd);
 
-				hglrc_is_current = reshade::hooks::call(wglMakeCurrent)(hdc, hglrc);
+				hglrc_is_current = reshade::hooks::call(wglMakeCurrent)(dummy_window_handle.second, hglrc);
 			}
 
 			if (hglrc_is_current)
@@ -917,18 +905,21 @@ extern "C" BOOL  WINAPI wglDeleteContext(HGLRC hglrc)
 				{
 					delete device;
 				}
-
-				// Restore previous device and render context
-				if (prev_hglrc != hglrc)
-					reshade::hooks::call(wglMakeCurrent)(prev_hdc, prev_hglrc);
 			}
 			else
 			{
 				reshade::log::message(reshade::log::level::warning, "Unable to make context current (error code %lu)! Leaking resources ...", GetLastError() & 0xFFFF);
 			}
 
-			if (dummy_window_handle != nullptr)
-				DestroyWindow(dummy_window_handle);
+			// Restore previous device and render context
+			if (prev_hglrc != hglrc)
+				reshade::hooks::call(wglMakeCurrent)(prev_hdc, prev_hglrc);
+
+			if (dummy_window_handle.first != nullptr)
+			{
+				ReleaseDC(dummy_window_handle.first, dummy_window_handle.second);
+				DestroyWindow(dummy_window_handle.first);
+			}
 
 			// Ensure the render context is not still current after deleting
 			if (it->second == g_opengl_context)
@@ -976,6 +967,10 @@ extern "C" BOOL  WINAPI wglShareLists(HGLRC hglrc1, HGLRC hglrc2)
 
 	{ const std::unique_lock<std::shared_mutex> lock(s_global_mutex);
 
+		// Find the root share context
+		for (auto it = s_shared_contexts.find(hglrc1); it != s_shared_contexts.end() && it->second != nullptr; it = s_shared_contexts.find(hglrc1))
+			hglrc1 = it->second;
+
 		s_shared_contexts[hglrc2] = hglrc1;
 	}
 
@@ -988,8 +983,9 @@ extern "C" BOOL  WINAPI wglMakeCurrent(HDC hdc, HGLRC hglrc)
 	reshade::log::message(reshade::log::level::info, "Redirecting wglMakeCurrent(hdc = %p, hglrc = %p) ...", hdc, hglrc);
 #endif
 
-	HGLRC shared_hglrc = hglrc;
+	const HDC prev_hdc = wglGetCurrentDC();
 	const HGLRC prev_hglrc = wglGetCurrentContext();
+	HGLRC shared_hglrc = hglrc;
 
 	static const auto trampoline = reshade::hooks::call(wglMakeCurrent);
 	if (!trampoline(hdc, hglrc))
@@ -1000,7 +996,7 @@ extern "C" BOOL  WINAPI wglMakeCurrent(HDC hdc, HGLRC hglrc)
 		return FALSE;
 	}
 
-	if (hglrc == prev_hglrc)
+	if (hdc == prev_hdc && hglrc == prev_hglrc)
 	{
 		// Nothing has changed, so there is nothing more to do
 		return TRUE;
@@ -1032,7 +1028,7 @@ extern "C" BOOL  WINAPI wglMakeCurrent(HDC hdc, HGLRC hglrc)
 		g_opengl_context = it->second;
 
 		assert(g_opengl_context != nullptr);
-		device = static_cast<wgl_device *>(g_opengl_context);
+		device = static_cast<wgl_device *>(g_opengl_context->get_device());
 	}
 	else
 	{
@@ -1594,231 +1590,231 @@ extern "C" PROC  WINAPI wglGetProcAddress(LPCSTR lpszProc)
 	if (!s_hooks_installed)
 	{
 #if 1
-	#define RESHADE_OPENGL_HOOK_PROC(name) \
-		reshade::hooks::install(#name, trampoline(#name), &name, true)
+#define RESHADE_OPENGL_HOOK_PROC(name) \
+	reshade::hooks::install(#name, trampoline(#name), &name, true)
 #else
 	// This does not work because the hooks are not registered and thus 'reshade::hooks::call' will fail
-	#define RESHADE_OPENGL_HOOK_PROC(name) \
-		if (0 == std::strcmp(lpszProc, #name)) \
-			return reinterpret_cast<PROC>(name)
+#define RESHADE_OPENGL_HOOK_PROC(name) \
+	if (0 == std::strcmp(lpszProc, #name)) \
+		return reinterpret_cast<PROC>(name)
 #endif
 
 #if RESHADE_ADDON
 #ifdef GL_VERSION_1_2
-		RESHADE_OPENGL_HOOK_PROC(glTexImage3D);
-		RESHADE_OPENGL_HOOK_PROC(glTexSubImage3D);
-		RESHADE_OPENGL_HOOK_PROC(glCopyTexSubImage3D);
-		RESHADE_OPENGL_HOOK_PROC(glDrawRangeElements);
+	RESHADE_OPENGL_HOOK_PROC(glTexImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glTexSubImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glCopyTexSubImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glDrawRangeElements);
 #endif
 #ifdef GL_VERSION_1_3
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTexImage1D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTexImage2D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTexImage3D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTexSubImage1D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTexSubImage2D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTexSubImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTexImage1D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTexImage2D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTexImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTexSubImage1D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTexSubImage2D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTexSubImage3D);
 #endif
 #ifdef GL_VERSION_1_4
-		RESHADE_OPENGL_HOOK_PROC(glBlendFuncSeparate);
-		RESHADE_OPENGL_HOOK_PROC(glBlendColor);
-		RESHADE_OPENGL_HOOK_PROC(glBlendEquation);
-		RESHADE_OPENGL_HOOK_PROC(glMultiDrawArrays);
-		RESHADE_OPENGL_HOOK_PROC(glMultiDrawElements);
+	RESHADE_OPENGL_HOOK_PROC(glBlendFuncSeparate);
+	RESHADE_OPENGL_HOOK_PROC(glBlendColor);
+	RESHADE_OPENGL_HOOK_PROC(glBlendEquation);
+	RESHADE_OPENGL_HOOK_PROC(glMultiDrawArrays);
+	RESHADE_OPENGL_HOOK_PROC(glMultiDrawElements);
 #endif
 #ifdef GL_VERSION_1_5
-		RESHADE_OPENGL_HOOK_PROC(glDeleteBuffers);
-		RESHADE_OPENGL_HOOK_PROC(glBufferData);
-		RESHADE_OPENGL_HOOK_PROC(glBufferSubData);
-		RESHADE_OPENGL_HOOK_PROC(glMapBuffer);
-		RESHADE_OPENGL_HOOK_PROC(glUnmapBuffer);
-		RESHADE_OPENGL_HOOK_PROC(glBindBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glDeleteBuffers);
+	RESHADE_OPENGL_HOOK_PROC(glBufferData);
+	RESHADE_OPENGL_HOOK_PROC(glBufferSubData);
+	RESHADE_OPENGL_HOOK_PROC(glMapBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glUnmapBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glBindBuffer);
 #endif
 #ifdef GL_VERSION_2_0
-		RESHADE_OPENGL_HOOK_PROC(glDeleteProgram);
-		RESHADE_OPENGL_HOOK_PROC(glLinkProgram);
-		RESHADE_OPENGL_HOOK_PROC(glShaderSource);
-		RESHADE_OPENGL_HOOK_PROC(glUseProgram);
-		RESHADE_OPENGL_HOOK_PROC(glBlendEquationSeparate);
-		RESHADE_OPENGL_HOOK_PROC(glStencilFuncSeparate);
-		RESHADE_OPENGL_HOOK_PROC(glStencilOpSeparate);
-		RESHADE_OPENGL_HOOK_PROC(glStencilMaskSeparate);
-		RESHADE_OPENGL_HOOK_PROC(glUniform1f);
-		RESHADE_OPENGL_HOOK_PROC(glUniform2f);
-		RESHADE_OPENGL_HOOK_PROC(glUniform3f);
-		RESHADE_OPENGL_HOOK_PROC(glUniform4f);
-		RESHADE_OPENGL_HOOK_PROC(glUniform1i);
-		RESHADE_OPENGL_HOOK_PROC(glUniform2i);
-		RESHADE_OPENGL_HOOK_PROC(glUniform3i);
-		RESHADE_OPENGL_HOOK_PROC(glUniform4i);
-		RESHADE_OPENGL_HOOK_PROC(glUniform1fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform2fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform3fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform4fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform1iv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform2iv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform3iv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform4iv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix2fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix3fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix4fv);
-		RESHADE_OPENGL_HOOK_PROC(glVertexAttribPointer);
+	RESHADE_OPENGL_HOOK_PROC(glDeleteProgram);
+	RESHADE_OPENGL_HOOK_PROC(glLinkProgram);
+	RESHADE_OPENGL_HOOK_PROC(glShaderSource);
+	RESHADE_OPENGL_HOOK_PROC(glUseProgram);
+	RESHADE_OPENGL_HOOK_PROC(glBlendEquationSeparate);
+	RESHADE_OPENGL_HOOK_PROC(glStencilFuncSeparate);
+	RESHADE_OPENGL_HOOK_PROC(glStencilOpSeparate);
+	RESHADE_OPENGL_HOOK_PROC(glStencilMaskSeparate);
+	RESHADE_OPENGL_HOOK_PROC(glUniform1f);
+	RESHADE_OPENGL_HOOK_PROC(glUniform2f);
+	RESHADE_OPENGL_HOOK_PROC(glUniform3f);
+	RESHADE_OPENGL_HOOK_PROC(glUniform4f);
+	RESHADE_OPENGL_HOOK_PROC(glUniform1i);
+	RESHADE_OPENGL_HOOK_PROC(glUniform2i);
+	RESHADE_OPENGL_HOOK_PROC(glUniform3i);
+	RESHADE_OPENGL_HOOK_PROC(glUniform4i);
+	RESHADE_OPENGL_HOOK_PROC(glUniform1fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform2fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform3fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform4fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform1iv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform2iv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform3iv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform4iv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix2fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix3fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix4fv);
+	RESHADE_OPENGL_HOOK_PROC(glVertexAttribPointer);
 #endif
 #ifdef GL_VERSION_2_1
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix2x3fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix3x2fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix2x4fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix4x2fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix3x4fv);
-		RESHADE_OPENGL_HOOK_PROC(glUniformMatrix4x3fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix2x3fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix3x2fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix2x4fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix4x2fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix3x4fv);
+	RESHADE_OPENGL_HOOK_PROC(glUniformMatrix4x3fv);
 #endif
 #ifdef GL_VERSION_3_0
-		RESHADE_OPENGL_HOOK_PROC(glMapBufferRange);
-		RESHADE_OPENGL_HOOK_PROC(glDeleteRenderbuffers);
-		RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture1D);
-		RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture2D);
-		RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture3D);
-		RESHADE_OPENGL_HOOK_PROC(glFramebufferTextureLayer);
-		RESHADE_OPENGL_HOOK_PROC(glFramebufferRenderbuffer);
-		RESHADE_OPENGL_HOOK_PROC(glRenderbufferStorage);
-		RESHADE_OPENGL_HOOK_PROC(glRenderbufferStorageMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glClearBufferiv);
-		RESHADE_OPENGL_HOOK_PROC(glClearBufferuiv);
-		RESHADE_OPENGL_HOOK_PROC(glClearBufferfv);
-		RESHADE_OPENGL_HOOK_PROC(glClearBufferfi);
-		RESHADE_OPENGL_HOOK_PROC(glBlitFramebuffer);
-		RESHADE_OPENGL_HOOK_PROC(glGenerateMipmap);
-		RESHADE_OPENGL_HOOK_PROC(glBindBufferBase);
-		RESHADE_OPENGL_HOOK_PROC(glBindBufferRange);
-		RESHADE_OPENGL_HOOK_PROC(glBindFramebuffer);
-		RESHADE_OPENGL_HOOK_PROC(glBindVertexArray);
-		RESHADE_OPENGL_HOOK_PROC(glUniform1ui);
-		RESHADE_OPENGL_HOOK_PROC(glUniform2ui);
-		RESHADE_OPENGL_HOOK_PROC(glUniform3ui);
-		RESHADE_OPENGL_HOOK_PROC(glUniform4ui);
-		RESHADE_OPENGL_HOOK_PROC(glUniform1uiv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform2uiv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform3uiv);
-		RESHADE_OPENGL_HOOK_PROC(glUniform4uiv);
-		RESHADE_OPENGL_HOOK_PROC(glDeleteVertexArrays);
-		RESHADE_OPENGL_HOOK_PROC(glVertexAttribIPointer);
+	RESHADE_OPENGL_HOOK_PROC(glMapBufferRange);
+	RESHADE_OPENGL_HOOK_PROC(glDeleteRenderbuffers);
+	RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture1D);
+	RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture2D);
+	RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture3D);
+	RESHADE_OPENGL_HOOK_PROC(glFramebufferTextureLayer);
+	RESHADE_OPENGL_HOOK_PROC(glFramebufferRenderbuffer);
+	RESHADE_OPENGL_HOOK_PROC(glRenderbufferStorage);
+	RESHADE_OPENGL_HOOK_PROC(glRenderbufferStorageMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glClearBufferiv);
+	RESHADE_OPENGL_HOOK_PROC(glClearBufferuiv);
+	RESHADE_OPENGL_HOOK_PROC(glClearBufferfv);
+	RESHADE_OPENGL_HOOK_PROC(glClearBufferfi);
+	RESHADE_OPENGL_HOOK_PROC(glBlitFramebuffer);
+	RESHADE_OPENGL_HOOK_PROC(glGenerateMipmap);
+	RESHADE_OPENGL_HOOK_PROC(glBindBufferBase);
+	RESHADE_OPENGL_HOOK_PROC(glBindBufferRange);
+	RESHADE_OPENGL_HOOK_PROC(glBindFramebuffer);
+	RESHADE_OPENGL_HOOK_PROC(glBindVertexArray);
+	RESHADE_OPENGL_HOOK_PROC(glUniform1ui);
+	RESHADE_OPENGL_HOOK_PROC(glUniform2ui);
+	RESHADE_OPENGL_HOOK_PROC(glUniform3ui);
+	RESHADE_OPENGL_HOOK_PROC(glUniform4ui);
+	RESHADE_OPENGL_HOOK_PROC(glUniform1uiv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform2uiv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform3uiv);
+	RESHADE_OPENGL_HOOK_PROC(glUniform4uiv);
+	RESHADE_OPENGL_HOOK_PROC(glDeleteVertexArrays);
+	RESHADE_OPENGL_HOOK_PROC(glVertexAttribIPointer);
 #endif
 #ifdef GL_VERSION_3_1
-		RESHADE_OPENGL_HOOK_PROC(glTexBuffer);
-		RESHADE_OPENGL_HOOK_PROC(glCopyBufferSubData);
-		RESHADE_OPENGL_HOOK_PROC(glDrawArraysInstanced);
-		RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstanced);
+	RESHADE_OPENGL_HOOK_PROC(glTexBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glCopyBufferSubData);
+	RESHADE_OPENGL_HOOK_PROC(glDrawArraysInstanced);
+	RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstanced);
 #endif
 #ifdef GL_VERSION_3_2
-		RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture);
-		RESHADE_OPENGL_HOOK_PROC(glTexImage2DMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glTexImage3DMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glDrawElementsBaseVertex);
-		RESHADE_OPENGL_HOOK_PROC(glDrawRangeElementsBaseVertex);
-		RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstancedBaseVertex);
-		RESHADE_OPENGL_HOOK_PROC(glMultiDrawElementsBaseVertex);
+	RESHADE_OPENGL_HOOK_PROC(glFramebufferTexture);
+	RESHADE_OPENGL_HOOK_PROC(glTexImage2DMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glTexImage3DMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glDrawElementsBaseVertex);
+	RESHADE_OPENGL_HOOK_PROC(glDrawRangeElementsBaseVertex);
+	RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstancedBaseVertex);
+	RESHADE_OPENGL_HOOK_PROC(glMultiDrawElementsBaseVertex);
 #endif
 #ifdef GL_VERSION_4_0
-		RESHADE_OPENGL_HOOK_PROC(glDrawArraysIndirect);
-		RESHADE_OPENGL_HOOK_PROC(glDrawElementsIndirect);
+	RESHADE_OPENGL_HOOK_PROC(glDrawArraysIndirect);
+	RESHADE_OPENGL_HOOK_PROC(glDrawElementsIndirect);
 #endif
 #ifdef GL_VERSION_4_1
-		RESHADE_OPENGL_HOOK_PROC(glScissorArrayv);
-		RESHADE_OPENGL_HOOK_PROC(glScissorIndexed);
-		RESHADE_OPENGL_HOOK_PROC(glScissorIndexedv);
-		RESHADE_OPENGL_HOOK_PROC(glViewportArrayv);
-		RESHADE_OPENGL_HOOK_PROC(glViewportIndexedf);
-		RESHADE_OPENGL_HOOK_PROC(glViewportIndexedfv);
-		RESHADE_OPENGL_HOOK_PROC(glVertexAttribLPointer);
+	RESHADE_OPENGL_HOOK_PROC(glScissorArrayv);
+	RESHADE_OPENGL_HOOK_PROC(glScissorIndexed);
+	RESHADE_OPENGL_HOOK_PROC(glScissorIndexedv);
+	RESHADE_OPENGL_HOOK_PROC(glViewportArrayv);
+	RESHADE_OPENGL_HOOK_PROC(glViewportIndexedf);
+	RESHADE_OPENGL_HOOK_PROC(glViewportIndexedfv);
+	RESHADE_OPENGL_HOOK_PROC(glVertexAttribLPointer);
 #endif
 #ifdef GL_VERSION_4_2
-		RESHADE_OPENGL_HOOK_PROC(glTexStorage1D);
-		RESHADE_OPENGL_HOOK_PROC(glTexStorage2D);
-		RESHADE_OPENGL_HOOK_PROC(glTexStorage3D);
-		RESHADE_OPENGL_HOOK_PROC(glBindImageTexture);
-		RESHADE_OPENGL_HOOK_PROC(glDrawArraysInstancedBaseInstance);
-		RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstancedBaseInstance);
-		RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstancedBaseVertexBaseInstance);
+	RESHADE_OPENGL_HOOK_PROC(glTexStorage1D);
+	RESHADE_OPENGL_HOOK_PROC(glTexStorage2D);
+	RESHADE_OPENGL_HOOK_PROC(glTexStorage3D);
+	RESHADE_OPENGL_HOOK_PROC(glBindImageTexture);
+	RESHADE_OPENGL_HOOK_PROC(glDrawArraysInstancedBaseInstance);
+	RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstancedBaseInstance);
+	RESHADE_OPENGL_HOOK_PROC(glDrawElementsInstancedBaseVertexBaseInstance);
 #endif
 #ifdef GL_VERSION_4_3
-		RESHADE_OPENGL_HOOK_PROC(glTextureView);
-		RESHADE_OPENGL_HOOK_PROC(glTexBufferRange);
-		RESHADE_OPENGL_HOOK_PROC(glTexStorage2DMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glTexStorage3DMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glCopyImageSubData);
-		RESHADE_OPENGL_HOOK_PROC(glBindVertexBuffer);
-		RESHADE_OPENGL_HOOK_PROC(glDispatchCompute);
-		RESHADE_OPENGL_HOOK_PROC(glDispatchComputeIndirect);
-		RESHADE_OPENGL_HOOK_PROC(glMultiDrawArraysIndirect);
-		RESHADE_OPENGL_HOOK_PROC(glMultiDrawElementsIndirect);
+	RESHADE_OPENGL_HOOK_PROC(glTextureView);
+	RESHADE_OPENGL_HOOK_PROC(glTexBufferRange);
+	RESHADE_OPENGL_HOOK_PROC(glTexStorage2DMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glTexStorage3DMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glCopyImageSubData);
+	RESHADE_OPENGL_HOOK_PROC(glBindVertexBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glDispatchCompute);
+	RESHADE_OPENGL_HOOK_PROC(glDispatchComputeIndirect);
+	RESHADE_OPENGL_HOOK_PROC(glMultiDrawArraysIndirect);
+	RESHADE_OPENGL_HOOK_PROC(glMultiDrawElementsIndirect);
 #endif
 #ifdef GL_VERSION_4_4
-		RESHADE_OPENGL_HOOK_PROC(glBufferStorage);
-		RESHADE_OPENGL_HOOK_PROC(glBindBuffersBase);
-		RESHADE_OPENGL_HOOK_PROC(glBindBuffersRange);
-		RESHADE_OPENGL_HOOK_PROC(glBindTextures);
-		RESHADE_OPENGL_HOOK_PROC(glBindImageTextures);
-		RESHADE_OPENGL_HOOK_PROC(glBindVertexBuffers);
+	RESHADE_OPENGL_HOOK_PROC(glBufferStorage);
+	RESHADE_OPENGL_HOOK_PROC(glBindBuffersBase);
+	RESHADE_OPENGL_HOOK_PROC(glBindBuffersRange);
+	RESHADE_OPENGL_HOOK_PROC(glBindTextures);
+	RESHADE_OPENGL_HOOK_PROC(glBindImageTextures);
+	RESHADE_OPENGL_HOOK_PROC(glBindVertexBuffers);
 #endif
 #ifdef GL_VERSION_4_5
-		RESHADE_OPENGL_HOOK_PROC(glTextureBuffer);
-		RESHADE_OPENGL_HOOK_PROC(glTextureBufferRange);
-		RESHADE_OPENGL_HOOK_PROC(glNamedBufferData);
-		RESHADE_OPENGL_HOOK_PROC(glNamedBufferStorage);
-		RESHADE_OPENGL_HOOK_PROC(glTextureStorage1D);
-		RESHADE_OPENGL_HOOK_PROC(glTextureStorage2D);
-		RESHADE_OPENGL_HOOK_PROC(glTextureStorage2DMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glTextureStorage3D);
-		RESHADE_OPENGL_HOOK_PROC(glTextureStorage3DMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glNamedBufferSubData);
-		RESHADE_OPENGL_HOOK_PROC(glTextureSubImage1D);
-		RESHADE_OPENGL_HOOK_PROC(glTextureSubImage2D);
-		RESHADE_OPENGL_HOOK_PROC(glTextureSubImage3D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTextureSubImage1D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTextureSubImage2D);
-		RESHADE_OPENGL_HOOK_PROC(glCompressedTextureSubImage3D);
-		RESHADE_OPENGL_HOOK_PROC(glCopyTextureSubImage1D);
-		RESHADE_OPENGL_HOOK_PROC(glCopyTextureSubImage2D);
-		RESHADE_OPENGL_HOOK_PROC(glCopyTextureSubImage3D);
-		RESHADE_OPENGL_HOOK_PROC(glMapNamedBuffer);
-		RESHADE_OPENGL_HOOK_PROC(glMapNamedBufferRange);
-		RESHADE_OPENGL_HOOK_PROC(glUnmapNamedBuffer);
-		RESHADE_OPENGL_HOOK_PROC(glCopyNamedBufferSubData);
-		RESHADE_OPENGL_HOOK_PROC(glNamedRenderbufferStorage);
-		RESHADE_OPENGL_HOOK_PROC(glNamedRenderbufferStorageMultisample);
-		RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferiv);
-		RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferuiv);
-		RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferfv);
-		RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferfi);
-		RESHADE_OPENGL_HOOK_PROC(glBlitNamedFramebuffer);
-		RESHADE_OPENGL_HOOK_PROC(glGenerateTextureMipmap);
-		RESHADE_OPENGL_HOOK_PROC(glBindTextureUnit);
+	RESHADE_OPENGL_HOOK_PROC(glTextureBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glTextureBufferRange);
+	RESHADE_OPENGL_HOOK_PROC(glNamedBufferData);
+	RESHADE_OPENGL_HOOK_PROC(glNamedBufferStorage);
+	RESHADE_OPENGL_HOOK_PROC(glTextureStorage1D);
+	RESHADE_OPENGL_HOOK_PROC(glTextureStorage2D);
+	RESHADE_OPENGL_HOOK_PROC(glTextureStorage2DMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glTextureStorage3D);
+	RESHADE_OPENGL_HOOK_PROC(glTextureStorage3DMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glNamedBufferSubData);
+	RESHADE_OPENGL_HOOK_PROC(glTextureSubImage1D);
+	RESHADE_OPENGL_HOOK_PROC(glTextureSubImage2D);
+	RESHADE_OPENGL_HOOK_PROC(glTextureSubImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTextureSubImage1D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTextureSubImage2D);
+	RESHADE_OPENGL_HOOK_PROC(glCompressedTextureSubImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glCopyTextureSubImage1D);
+	RESHADE_OPENGL_HOOK_PROC(glCopyTextureSubImage2D);
+	RESHADE_OPENGL_HOOK_PROC(glCopyTextureSubImage3D);
+	RESHADE_OPENGL_HOOK_PROC(glMapNamedBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glMapNamedBufferRange);
+	RESHADE_OPENGL_HOOK_PROC(glUnmapNamedBuffer);
+	RESHADE_OPENGL_HOOK_PROC(glCopyNamedBufferSubData);
+	RESHADE_OPENGL_HOOK_PROC(glNamedRenderbufferStorage);
+	RESHADE_OPENGL_HOOK_PROC(glNamedRenderbufferStorageMultisample);
+	RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferiv);
+	RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferuiv);
+	RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferfv);
+	RESHADE_OPENGL_HOOK_PROC(glClearNamedFramebufferfi);
+	RESHADE_OPENGL_HOOK_PROC(glBlitNamedFramebuffer);
+	RESHADE_OPENGL_HOOK_PROC(glGenerateTextureMipmap);
+	RESHADE_OPENGL_HOOK_PROC(glBindTextureUnit);
 #endif
 
-		// GL_ARB_vertex_program / GL_ARB_fragment_program
-		RESHADE_OPENGL_HOOK_PROC(glBindProgramARB);
-		RESHADE_OPENGL_HOOK_PROC(glProgramStringARB);
-		RESHADE_OPENGL_HOOK_PROC(glDeleteProgramsARB);
+	// GL_ARB_vertex_program / GL_ARB_fragment_program
+	RESHADE_OPENGL_HOOK_PROC(glBindProgramARB);
+	RESHADE_OPENGL_HOOK_PROC(glProgramStringARB);
+	RESHADE_OPENGL_HOOK_PROC(glDeleteProgramsARB);
 
-		// GL_EXT_framebuffer_object
-		RESHADE_OPENGL_HOOK_PROC(glBindFramebufferEXT);
+	// GL_EXT_framebuffer_object
+	RESHADE_OPENGL_HOOK_PROC(glBindFramebufferEXT);
 
-		// GL_EXT_direct_state_access
-		RESHADE_OPENGL_HOOK_PROC(glBindMultiTextureEXT);
+	// GL_EXT_direct_state_access
+	RESHADE_OPENGL_HOOK_PROC(glBindMultiTextureEXT);
 #endif
 
-		// WGL_ARB_create_context
-		RESHADE_OPENGL_HOOK_PROC(wglCreateContextAttribsARB);
+	// WGL_ARB_create_context
+	RESHADE_OPENGL_HOOK_PROC(wglCreateContextAttribsARB);
 
-		// WGL_ARB_pbuffer
-		RESHADE_OPENGL_HOOK_PROC(wglCreatePbufferARB);
-		RESHADE_OPENGL_HOOK_PROC(wglDestroyPbufferARB);
-		RESHADE_OPENGL_HOOK_PROC(wglGetPbufferDCARB);
-		RESHADE_OPENGL_HOOK_PROC(wglReleasePbufferDCARB);
+	// WGL_ARB_pbuffer
+	RESHADE_OPENGL_HOOK_PROC(wglCreatePbufferARB);
+	RESHADE_OPENGL_HOOK_PROC(wglDestroyPbufferARB);
+	RESHADE_OPENGL_HOOK_PROC(wglGetPbufferDCARB);
+	RESHADE_OPENGL_HOOK_PROC(wglReleasePbufferDCARB);
 
-		// WGL_ARB_pixel_format
-		RESHADE_OPENGL_HOOK_PROC(wglChoosePixelFormatARB);
-		RESHADE_OPENGL_HOOK_PROC(wglGetPixelFormatAttribivARB);
-		RESHADE_OPENGL_HOOK_PROC(wglGetPixelFormatAttribfvARB);
+	// WGL_ARB_pixel_format
+	RESHADE_OPENGL_HOOK_PROC(wglChoosePixelFormatARB);
+	RESHADE_OPENGL_HOOK_PROC(wglGetPixelFormatAttribivARB);
+	RESHADE_OPENGL_HOOK_PROC(wglGetPixelFormatAttribfvARB);
 
 		// Install all OpenGL hooks in a single batch job
 		reshade::hook::apply_queued_actions();

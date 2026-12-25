@@ -33,6 +33,9 @@ file(WRITE "${RESHADE_GENERATED_INCLUDE_DIR}/version.h"
 #define VERSION_STRING_PRODUCT \"${RESHADE_VERSION_MAJOR}.${RESHADE_VERSION_MINOR}.${RESHADE_VERSION_REVISION}\"
 ")
 
+# The version header is generated above instead
+list(REMOVE_ITEM RESHADE_SOURCE res/version.h)
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
@@ -69,7 +72,7 @@ reshade_wayland_protocol(RESHADE_WAYLAND_CURSOR_SHAPE "${WAYLAND_PROTOCOLS_DIR}/
 reshade_wayland_protocol(RESHADE_WAYLAND_TABLET "${WAYLAND_PROTOCOLS_DIR}/unstable/tablet/tablet-unstable-v2.xml")
 
 set(RESHADE_LINUX_INPUT_SOURCES
-  source/input.cpp
+  source/linux/input.cpp
   source/linux/input_backend.cpp
   source/linux/input_linux.cpp
   source/linux/key_translation.cpp
@@ -139,60 +142,18 @@ function(reshade_configure_linux_target target)
   target_sources(
     ${target}
     PRIVATE
-      source/ini_file.cpp
-      source/addon.cpp
-      source/addon.hpp
-      source/addon_manager.cpp
-      source/addon_manager.hpp
-      source/runtime.cpp
-      source/runtime_api.cpp
-      source/runtime_manager.cpp
-      source/state_block.cpp
-      source/imgui_function_table.cpp
-      source/imgui_function_table_18600.cpp
-      source/imgui_function_table_18971.cpp
-      source/imgui_function_table_19000.cpp
-      source/imgui_function_table_19040.cpp
-      source/imgui_function_table_19180.cpp
-      source/imgui_function_table_19191.cpp
-      source/imgui_function_table_19222.cpp
-      source/imgui_function_table_19250.cpp
-      ${RESHADE_SOURCE_VULKAN}
       ${RESHADE_LINUX_INPUT_SOURCES}
       ${RESHADE_LOCALIZATION_HEADER}
       ${RESHADE_LOCALIZATION_SOURCE}
-      source/imgui_code_editor.cpp
-      source/imgui_widgets.cpp
       source/dll_log.cpp
       source/linux/game_identity.cpp
       source/linux/platform_utils.cpp
       source/linux/process_environment.cpp
+      source/linux/runtime_input.cpp
       source/linux/runtime_platform.cpp
-      source/runtime_gui.cpp
   )
-  target_compile_definitions(
-    ${target}
-    PRIVATE
-      RESHADE_GUI=1
-      RESHADE_API_LIBRARY_EXPORT
-      RESHADE_ADDON=2
-      RESHADE_LOCALIZATION
-      $<$<CONFIG:Debug>:RESHADE_VERBOSE_LOG>
-      $<$<CONFIG:Debug>:_DEBUG>
-      $<$<CONFIG:Release>:NDEBUG>
-  )
-  set_source_files_properties(examples/09-depth/generic_depth_addon.cpp PROPERTIES COMPILE_DEFINITIONS BUILTIN_ADDON)
-  set_source_files_properties(examples/09-depth/generic_depth_addon.cpp PROPERTIES COMPILE_FLAGS "-include reshade.hpp")
-  target_sources(${target} PRIVATE examples/09-depth/generic_depth_addon.cpp)
-  set_source_files_properties(examples/15-effect_runtime_sync/runtime_sync_addon.cpp PROPERTIES COMPILE_DEFINITIONS BUILTIN_ADDON)
-  set_source_files_properties(examples/15-effect_runtime_sync/runtime_sync_addon.cpp PROPERTIES COMPILE_FLAGS "-include reshade.hpp")
-  target_sources(${target} PRIVATE examples/15-effect_runtime_sync/runtime_sync_addon.cpp)
-  target_link_libraries(
-    ${target}
-    PRIVATE
-      ReShadeFX fpng glad ImGui jxl stb utfcpp VMA Threads::Threads ${CMAKE_DL_LIBS}
-      ${RESHADE_LINUX_INPUT_LIBRARIES} PkgConfig::FONTCONFIG
-  )
+  target_compile_definitions(${target} PRIVATE RESHADE_LOCALIZATION)
+  target_link_libraries(${target} PRIVATE Threads::Threads ${CMAKE_DL_LIBS} ${RESHADE_LINUX_INPUT_LIBRARIES} PkgConfig::FONTCONFIG)
   target_link_options(${target} PRIVATE -Wl,--no-undefined)
 
   set(RESHADE_LAYER_LIBRARY_PATH "../../../${CMAKE_INSTALL_LIBDIR}/reshade/ReShade${RESHADE_SUFFIX}${CMAKE_SHARED_LIBRARY_SUFFIX}")

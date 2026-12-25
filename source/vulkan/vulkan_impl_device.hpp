@@ -36,8 +36,9 @@ namespace reshade::vulkan
 			VkDevice device,
 			VkPhysicalDevice physical_device,
 			VkInstance instance,
-			uint32_t api_version,
-			const GladVulkanContext &dispatch_table, const VkPhysicalDeviceFeatures &enabled_features);
+			const GladVulkanContext &dispatch_table,
+			const VkPhysicalDeviceFeatures &enabled_features,
+			uint32_t api_version = VK_API_VERSION_1_1);
 		~device_impl();
 
 		api::device_api get_api() const final { return api::device_api::vulkan; }
@@ -61,8 +62,8 @@ namespace reshade::vulkan
 		api::resource get_resource_from_view(api::resource_view view) const final;
 		api::resource_view_desc get_resource_view_desc(api::resource_view view) const final;
 
-		uint64_t get_resource_gpu_address(api::resource resource) const;
-		uint64_t get_resource_view_gpu_address(api::resource_view view) const final;
+		uint64_t get_resource_gpu_address(api::resource resource) const final;
+		uint64_t get_resource_gpu_address(api::resource_view view) const;
 
 		bool map_buffer_region(api::resource resource, uint64_t offset, uint64_t size, api::map_access access, void **out_data) final;
 		void unmap_buffer_region(api::resource resource) final;
@@ -159,6 +160,7 @@ namespace reshade::vulkan
 
 		const GladVulkanContext _dispatch_table;
 		const VkPhysicalDeviceFeatures _enabled_features;
+		const uint32_t _api_version;
 
 	private:
 #if VK_EXT_external_memory_host

@@ -12,13 +12,6 @@
 
 #define RESHADEFX_SHORT_CIRCUIT 0
 
-reshadefx::parser::parser()
-{
-}
-reshadefx::parser::~parser()
-{
-}
-
 void reshadefx::parser::error(const location &location, unsigned int code, const std::string &message)
 {
 	_errors += location.source;
@@ -48,7 +41,11 @@ void reshadefx::parser::backup()
 }
 void reshadefx::parser::restore()
 {
-	_lexer->reset_to_offset(_token_backup.offset + _token_backup.length);
+	// Reset the lexer to the end of the backup token (which is on a single line, so only the column advances)
+	location location = _token_backup.location;
+	location.column += static_cast<unsigned int>(_token_backup.length);
+
+	_lexer->reset_to_offset(_token_backup.offset + _token_backup.length, location);
 	_token_next = _token_backup; // Copy instead of move here, since restore may be called twice (from 'accept_type_class' and then again from 'parse_expression_unary')
 }
 
@@ -125,8 +122,6 @@ bool reshadefx::parser::accept_type_class(type &type)
 
 	if (peek(tokenid::identifier) || peek(tokenid::colon_colon))
 	{
-		type.base = type::t_struct;
-
 		backup(); // Need to restore if this identifier does not turn out to be a structure
 
 		std::string identifier;
@@ -135,7 +130,8 @@ bool reshadefx::parser::accept_type_class(type &type)
 		{
 			if (symbol.id && symbol.op == symbol_type::structure)
 			{
-				type.struct_definition = symbol.id;
+				type.base = type::t_struct;
+				type.base_definition = symbol.type.base_definition;
 				return true;
 			}
 		}
@@ -197,6 +193,11 @@ bool reshadefx::parser::accept_type_class(type &type)
 			{
 				error(_token.location, 3123, "matrix element type must be a scalar type");
 				return false;
+			}
+			else if (!type.is_floating_point()) // GLSL and SPIR-V only support floating-point matrices
+			{
+				warning(_token.location, 3123, "integer and boolean matrix types are not supported, using floating-point matrix type instead");
+				type.base = type::t_float;
 			}
 
 			if (!expect(',') || !expect(tokenid::int_literal))
@@ -483,6 +484,13 @@ bool reshadefx::parser::accept_type_class(type &type)
 
 	consume();
 
+	// GLSL and SPIR-V only support floating-point matrices
+	if (type.is_matrix() && !type.is_floating_point())
+	{
+		warning(_token.location, 3123, "integer and boolean matrix types are not supported, using floating-point matrix type instead");
+		type.base = type::t_float;
+	}
+
 	return true;
 }
 bool reshadefx::parser::accept_type_qualifiers(type &type)
@@ -661,9 +669,9 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			return false;
 
 		// Unary operators are only valid on basic types
-		if (!exp.type.is_scalar() && !exp.type.is_vector() && !exp.type.is_matrix())
+		if (!exp.type.is_numeric() || exp.type.is_array())
 		{
-			error(exp.location, 3022, "scalar, vector, or matrix expected");
+			error(location, 3022, "scalar, vector, or matrix expected");
 			return false;
 		}
 
@@ -673,6 +681,11 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			if (exp.type.has(type::q_const) || !exp.is_lvalue)
 			{
 				error(location, 3025, "l-value specifies const object");
+				return false;
+			}
+			if (exp.type.is_boolean())
+			{
+				error(exp.location, 3020, "operator cannot be used with a bool lvalue");
 				return false;
 			}
 
@@ -694,9 +707,18 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				return false;
 			}
 
-			// The logical not operator expects a boolean type as input, so perform cast if necessary
-			if (op == tokenid::exclaim && !exp.type.is_boolean())
-				exp.add_cast_operation({ type::t_bool, exp.type.rows, exp.type.cols }); // The result will be boolean as well
+			if (op == tokenid::exclaim)
+			{
+				// Matrices are always floating-point, so the logical not operator cannot be applied to them, since that would produce a boolean matrix
+				if (exp.type.is_matrix())
+				{
+					error(exp.location, 3020, "operator cannot be used with a matrix");
+					return false;
+				}
+
+				// The logical not operator expects a boolean type as input, so perform cast if necessary
+				exp.add_cast_operation({ type::t_bool, exp.type.rows, exp.type.cols });
+			}
 
 			// Constant expressions can be evaluated at compile time
 			if (!exp.evaluate_constant_expression(op))
@@ -734,7 +756,7 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				// Check if a cast between these types is valid
 				if (!type::rank(exp.type, cast_type))
 				{
-					error(location, 3017, "cannot convert these types (from " + exp.type.description() + " to " + cast_type.description() + ')');
+					error(location, 3017, "cannot convert from '" + exp.type.description() + "' to '" + cast_type.description() + '\'');
 					return false;
 				}
 
@@ -751,86 +773,6 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 		// Parse expression between the parentheses
 		if (!parse_expression(exp) || !expect(')'))
 			return false;
-	}
-	else if (accept('{'))
-	{
-		bool is_constant = true;
-		std::vector<expression> elements;
-		type composite_type = { type::t_void, 1, 1 };
-
-		while (!peek('}'))
-		{
-			// There should be a comma between arguments
-			if (!elements.empty() && !expect(','))
-			{
-				consume_until('}');
-				return false;
-			}
-
-			// Initializer lists might contain a comma at the end, so break out of the loop if nothing follows afterwards
-			if (peek('}'))
-				break;
-
-			expression &element_exp = elements.emplace_back();
-			// Propagate precise qualifier to elements
-			if (precise)
-				element_exp.type.qualifiers |= type::q_precise;
-
-			// Parse the argument expression
-			if (!parse_expression_assignment(element_exp))
-			{
-				consume_until('}');
-				return false;
-			}
-
-			if (element_exp.type.is_array())
-			{
-				error(element_exp.location, 3119, "arrays cannot be multi-dimensional");
-				consume_until('}');
-				return false;
-			}
-			if (composite_type.base != type::t_void && element_exp.type.struct_definition != composite_type.struct_definition)
-			{
-				error(element_exp.location, 3017, "cannot convert these types (from " + element_exp.type.description() + " to " + composite_type.description() + ')');
-				consume_until('}');
-				return false;
-			}
-
-			is_constant &= element_exp.is_constant; // Result is only constant if all arguments are constant
-			composite_type = type::merge(composite_type, element_exp.type);
-		}
-
-		// Constant arrays can be constructed at compile time
-		if (is_constant)
-		{
-			constant result = {};
-			for (expression &element_exp : elements)
-			{
-				element_exp.add_cast_operation(composite_type);
-				result.array_data.push_back(element_exp.constant);
-			}
-
-			composite_type.array_length = static_cast<unsigned int>(elements.size());
-
-			exp.reset_to_rvalue_constant(location, std::move(result), composite_type);
-		}
-		else
-		{
-			// Resolve all access chains
-			for (expression &element_exp : elements)
-			{
-				element_exp.add_cast_operation(composite_type);
-				const codegen::id element_value = _codegen->emit_load(element_exp);
-				element_exp.reset_to_rvalue(element_exp.location, element_value, composite_type);
-			}
-
-			composite_type.array_length = static_cast<unsigned int>(elements.size());
-
-			const codegen::id result = _codegen->emit_construct(location, composite_type, elements);
-			exp.reset_to_rvalue(location, result, composite_type);
-		}
-
-		return expect('}');
 	}
 	else if (accept(tokenid::true_literal))
 	{
@@ -862,12 +804,12 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 
 		exp.reset_to_rvalue_constant(location, std::move(value));
 	}
-	else if (type type = {}; accept_type_class(type)) // Check if this is a constructor call expression
+	else if (type construct_type = {}; accept_type_class(construct_type)) // Check if this is a constructor call expression
 	{
 		if (!expect('('))
 			return false;
 
-		if (!type.is_numeric())
+		if (!construct_type.is_numeric())
 		{
 			error(location, 3037, "constructors only defined for numeric base types");
 			return false;
@@ -883,6 +825,7 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 		// Parse entire argument expression list
 		bool is_constant = true;
 		unsigned int num_components = 0;
+		bool has_loaded_argument = false;
 		std::vector<expression> arguments;
 
 		while (!peek(')'))
@@ -901,10 +844,18 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				return false;
 
 			// Constructors are only defined for numeric base types
-			if (!argument_exp.type.is_numeric())
+			if (!argument_exp.type.is_numeric() || argument_exp.type.is_array())
 			{
 				error(argument_exp.location, 3017, "cannot convert non-numeric types");
 				return false;
+			}
+
+			// Load the argument right away, so that side effects of the following arguments do not affect it
+			// The last argument is loaded too if any previous one was, so that all arguments are loaded the same way 
+			if (argument_exp.is_lvalue && (has_loaded_argument || !peek(')')))
+			{
+				argument_exp.reset_to_rvalue(argument_exp.location, _codegen->emit_load(argument_exp, true), argument_exp.type);
+				has_loaded_argument = true;
 			}
 
 			is_constant &= argument_exp.is_constant; // Result is only constant if all arguments are constant
@@ -916,13 +867,13 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			return false;
 
 		// The total number of argument elements needs to match the number of elements in the result type
-		if (num_components != type.components())
+		if (num_components != construct_type.components())
 		{
 			error(location, 3014, "incorrect number of arguments to numeric-type constructor");
 			return false;
 		}
 
-		assert(num_components > 0 && num_components <= 16 && !type.is_array());
+		assert(num_components > 0 && num_components <= 16 && !construct_type.is_array());
 
 		if (is_constant) // Constants can be converted at compile time
 		{
@@ -930,15 +881,15 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			unsigned int i = 0;
 			for (expression &argument_exp : arguments)
 			{
-				argument_exp.add_cast_operation({ type.base, argument_exp.type.rows, argument_exp.type.cols });
+				argument_exp.add_cast_operation(construct_type.base);
 
-				for (unsigned int k = 0; k < argument_exp.type.components(); ++k)
-					result.as_uint[i++] = argument_exp.constant.as_uint[k];
+				for (unsigned int c = 0; c < argument_exp.type.components(); ++c)
+					result.as_uint[i++] = argument_exp.constant.as_uint[c];
 			}
 
-			exp.reset_to_rvalue_constant(location, std::move(result), type);
+			exp.reset_to_rvalue_constant(location, std::move(result), construct_type);
 		}
-		else if (arguments.size() > 1)
+		else if (arguments.size() > 1 || (arguments[0].type.is_matrix() && construct_type.is_vector())) // Constructing a vector from a matrix is not a valid cast, so has to be done component-wise too
 		{
 			// Flatten all arguments to a list of scalars
 			for (auto it = arguments.begin(); it != arguments.end();)
@@ -947,12 +898,9 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				if (it->type.is_scalar())
 				{
 					expression &argument_exp = *it++;
+					argument_exp.add_cast_operation(construct_type.base);
 
-					struct type scalar_type = argument_exp.type;
-					scalar_type.base = type.base;
-					argument_exp.add_cast_operation(scalar_type);
-
-					argument_exp.reset_to_rvalue(argument_exp.location, _codegen->emit_load(argument_exp), scalar_type);
+					argument_exp.reset_to_rvalue(argument_exp.location, _codegen->emit_load(argument_exp), argument_exp.type);
 				}
 				else
 				{
@@ -963,23 +911,24 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 					for (unsigned int i = argument_exp.type.components(); i > 0; --i)
 					{
 						expression argument_scalar_exp = argument_exp;
-						argument_scalar_exp.add_constant_index_access(i - 1);
+						argument_scalar_exp.add_swizzle_access(static_cast<signed char>(argument_exp.type.is_matrix() ? ((i - 1) / argument_exp.type.cols) * 4 + (i - 1) % argument_exp.type.cols : i - 1));
 
 						it = arguments.insert(it, argument_scalar_exp);
 					}
 				}
 			}
 
-			const codegen::id result = _codegen->emit_construct(location, type, arguments);
+			const codegen::id result = _codegen->emit_construct(location, construct_type, arguments);
 
-			exp.reset_to_rvalue(location, result, type);
+			exp.reset_to_rvalue(location, result, construct_type);
 		}
 		else // A constructor call with a single argument is identical to a cast
 		{
 			assert(!arguments.empty());
 
 			// Reset expression to the only argument and add cast to expression access chain
-			exp = std::move(arguments[0]); exp.add_cast_operation(type);
+			exp = std::move(arguments[0]);
+			exp.add_cast_operation(construct_type);
 		}
 	}
 	// At this point only identifiers are left to check and resolve
@@ -996,12 +945,14 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			// Can only call symbols that are functions, but do not abort yet if no symbol was found since the identifier may reference an intrinsic
 			if (symbol.id && symbol.op != symbol_type::function)
 			{
-				error(location, 3005, "identifier '" + identifier + "' represents a variable, not a function");
+				error(location, 3005, '\'' + identifier + "': identifier represents a variable, not a function");
 				return false;
 			}
 
 			// Parse entire argument expression list
+			bool has_loaded_argument = false;
 			std::vector<expression> arguments;
+			std::vector<expression> parameters;
 
 			while (!peek(')'))
 			{
@@ -1017,6 +968,15 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				// Parse the argument expression
 				if (!parse_expression_assignment(argument_exp))
 					return false;
+
+				// Load the argument right away, so that side effects of the following arguments do not affect it (the argument itself stays an l-value for output and object parameters)
+				// The last argument is loaded too if any previous one was, so that all arguments are loaded the same way
+				expression &parameter_exp = parameters.emplace_back(argument_exp);
+				if (argument_exp.is_lvalue && !argument_exp.type.is_object() && (has_loaded_argument || !peek(')')))
+				{
+					parameter_exp.reset_to_rvalue(argument_exp.location, _codegen->emit_load(argument_exp, true), argument_exp.type);
+					has_loaded_argument = true;
+				}
 			}
 
 			// The list should be terminated with a parenthesis
@@ -1044,72 +1004,75 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				return false;
 			}
 
-			assert(symbol.function != nullptr);
+			function *const current_function = _codegen->_current_function;
+			const function *const symbol_function = symbol.type.base_definition.function;
+			assert(symbol_function != nullptr);
 
-			std::vector<expression> parameters(symbol.function->parameter_list.size());
+			// Functions can only call functions declared before them, so a function calling itself is the only possible recursion
+			if (symbol_function == current_function)
+			{
+				error(location, 3500, '\'' + identifier + "': recursive functions not allowed");
+				return false;
+			}
 
-			// We need to allocate some temporary variables to pass in and load results from pointer parameters
+			parameters.resize(symbol_function->parameter_list.size());
+
+			// Turn the argument values into parameters, which means allocating some temporary variables to pass in and load results from pointer parameters
 			for (size_t i = 0; i < arguments.size(); ++i)
 			{
-				const auto &param_type = symbol.function->parameter_list[i].type;
+				const type &param_type = symbol_function->parameter_list[i].type;
 
 				if (param_type.has(type::q_out) && (!arguments[i].is_lvalue || (arguments[i].type.has(type::q_const) && !arguments[i].type.is_object())))
 				{
-					error(arguments[i].location, 3025, "l-value specifies const object for an 'out' parameter");
+					error(arguments[i].location, 3025, "out parameters require l-value arguments");
 					return false;
 				}
 
 				if (arguments[i].type.components() > param_type.components())
 					warning(arguments[i].location, 3206, "implicit truncation of vector type");
 
-				if (symbol.op == symbol_type::function || param_type.has(type::q_out))
+				expression argument_exp = parameters[i];
+				argument_exp.add_cast_operation(param_type);
+
+				if (symbol.op != symbol_type::function && !param_type.has(type::q_out))
 				{
-					if (param_type.is_object() || param_type.has(type::q_groupshared) /* Special case for atomic intrinsics */)
-					{
-						if (arguments[i].type != param_type)
-						{
-							error(location, 3004, "no matching intrinsic overload for '" + identifier + '\'');
-							return false;
-						}
-
-						assert(arguments[i].is_lvalue);
-
-						// Do not shadow object or pointer parameters to function calls
-						size_t chain_index = 0;
-						const codegen::id access_chain = _codegen->emit_access_chain(arguments[i], chain_index);
-						parameters[i].reset_to_lvalue(arguments[i].location, access_chain, param_type);
-						assert(chain_index == arguments[i].chain.size());
-
-						// This is referencing a l-value, but want to avoid copying below
-						parameters[i].is_lvalue = false;
-					}
-					else
-					{
-						// All user-defined functions actually accept pointers as arguments, same applies to intrinsics with 'out' parameters
-						const codegen::id temp_variable = _codegen->define_variable(arguments[i].location, param_type);
-						parameters[i].reset_to_lvalue(arguments[i].location, temp_variable, param_type);
-					}
-				}
-				else
-				{
-					expression argument_exp = arguments[i];
-					argument_exp.add_cast_operation(param_type);
 					const codegen::id argument_value = _codegen->emit_load(argument_exp);
-					parameters[i].reset_to_rvalue(argument_exp.location, argument_value, param_type);
+					parameters[i].reset_to_rvalue(arguments[i].location, argument_value, param_type);
 
 					// Keep track of whether the parameter is a constant for code generation (this makes the expression invalid for all other uses)
+					parameters[i].constant = argument_exp.constant;
 					parameters[i].is_constant = argument_exp.is_constant;
+					continue;
 				}
-			}
 
-			// Copy in parameters from the argument access chains to parameter variables
-			for (size_t i = 0; i < arguments.size(); ++i)
-			{
-				// Only do this for pointer parameters as discovered above
+				if (param_type.is_object() || param_type.has(type::q_groupshared) /* Special case for atomic intrinsics */)
+				{
+					if (arguments[i].type != param_type)
+					{
+						error(location, 3004, "no matching intrinsic overload for '" + identifier + '\'');
+						return false;
+					}
+
+					assert(arguments[i].is_lvalue);
+
+					// Do not shadow object or pointer parameters to function calls
+					size_t chain_index = 0;
+					const codegen::id access_chain = _codegen->emit_access_chain(arguments[i], chain_index);
+					parameters[i].reset_to_lvalue(arguments[i].location, access_chain, param_type);
+					assert(chain_index == arguments[i].chain.size());
+
+					// This is referencing a l-value, but want to avoid copying below
+					parameters[i].is_lvalue = false;
+					continue;
+				}
+
+				// All user-defined functions actually accept pointers as arguments, same applies to intrinsics with 'out' parameters
+				const codegen::id temp_variable = _codegen->define_variable(arguments[i].location, param_type);
+				parameters[i].reset_to_lvalue(arguments[i].location, temp_variable, param_type);
+
+				// Copy in argument value to the parameter variable
 				if (parameters[i].is_lvalue && parameters[i].type.has(type::q_in) && !parameters[i].type.is_object())
 				{
-					expression argument_exp = arguments[i];
-					argument_exp.add_cast_operation(parameters[i].type);
 					const codegen::id argument_value = _codegen->emit_load(argument_exp);
 					_codegen->emit_store(parameters[i], argument_value);
 				}
@@ -1120,25 +1083,28 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			{
 				assert(symbol.op == symbol_type::function);
 
-				const auto &param = symbol.function->parameter_list[i];
+				const auto &param = symbol_function->parameter_list[i];
 				assert(param.has_default_value || !_errors.empty());
 
 				const codegen::id temp_variable = _codegen->define_variable(param.location, param.type);
 				parameters[i].reset_to_lvalue(param.location, temp_variable, param.type);
 
-				const codegen::id argument_value = _codegen->emit_constant(param.type, param.default_value);
-				_codegen->emit_store(parameters[i], argument_value);
+				{
+					const codegen::id argument_value = _codegen->emit_constant(param.type, param.default_value);
+					_codegen->emit_store(parameters[i], argument_value);
+				}
 			}
 
+			construct_type = symbol_function->return_type;
 			if (precise)
-				symbol.type.qualifiers |= type::q_precise;
+				construct_type.qualifiers |= type::q_precise;
 
 			// Check if the call resolving found an intrinsic or function and invoke the corresponding code
 			const codegen::id result = (symbol.op == symbol_type::function) ?
-				_codegen->emit_call(location, symbol.id, symbol.type, parameters) :
-				_codegen->emit_call_intrinsic(location, symbol.id, symbol.type, parameters);
+				_codegen->emit_call(location, symbol.id, construct_type, parameters) :
+				_codegen->emit_call_intrinsic(location, symbol.id, construct_type, parameters);
 
-			exp.reset_to_rvalue(location, result, symbol.type);
+			exp.reset_to_rvalue(location, result, construct_type);
 
 			// Copy out parameters from parameter variables back to the argument access chains
 			for (size_t i = 0; i < arguments.size(); ++i)
@@ -1148,37 +1114,38 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				{
 					expression argument_exp = parameters[i];
 					argument_exp.add_cast_operation(arguments[i].type);
+
 					const codegen::id argument_value = _codegen->emit_load(argument_exp);
 					_codegen->emit_store(arguments[i], argument_value);
 				}
 			}
 
-			if (_codegen->_current_function != nullptr && symbol.op == symbol_type::function)
+			if (symbol.op == symbol_type::function)
 			{
 				// Calling a function makes the caller inherit all sampler and storage object references from the callee
-				if (!symbol.function->referenced_samplers.empty())
+				if (!symbol_function->referenced_samplers.empty())
 				{
 					std::vector<codegen::id> referenced_samplers;
-					referenced_samplers.reserve(_codegen->_current_function->referenced_samplers.size() + symbol.function->referenced_samplers.size());
-					std::set_union(_codegen->_current_function->referenced_samplers.begin(), _codegen->_current_function->referenced_samplers.end(), symbol.function->referenced_samplers.begin(), symbol.function->referenced_samplers.end(), std::back_inserter(referenced_samplers));
-					_codegen->_current_function->referenced_samplers = std::move(referenced_samplers);
+					referenced_samplers.reserve(current_function->referenced_samplers.size() + symbol_function->referenced_samplers.size());
+					std::set_union(current_function->referenced_samplers.begin(), current_function->referenced_samplers.end(), symbol_function->referenced_samplers.begin(), symbol_function->referenced_samplers.end(), std::back_inserter(referenced_samplers));
+					current_function->referenced_samplers = std::move(referenced_samplers);
 				}
-				if (!symbol.function->referenced_storages.empty())
+				if (!symbol_function->referenced_storages.empty())
 				{
 					std::vector<codegen::id> referenced_storages;
-					referenced_storages.reserve(_codegen->_current_function->referenced_storages.size() + symbol.function->referenced_storages.size());
-					std::set_union(_codegen->_current_function->referenced_storages.begin(), _codegen->_current_function->referenced_storages.end(), symbol.function->referenced_storages.begin(), symbol.function->referenced_storages.end(), std::back_inserter(referenced_storages));
-					_codegen->_current_function->referenced_storages = std::move(referenced_storages);
+					referenced_storages.reserve(current_function->referenced_storages.size() + symbol_function->referenced_storages.size());
+					std::set_union(current_function->referenced_storages.begin(), current_function->referenced_storages.end(), symbol_function->referenced_storages.begin(), symbol_function->referenced_storages.end(), std::back_inserter(referenced_storages));
+					current_function->referenced_storages = std::move(referenced_storages);
 				}
 
 				// Add callee and all its function references to the callers function references
 				{
 					std::vector<codegen::id> referenced_functions;
-					std::set_union(_codegen->_current_function->referenced_functions.begin(), _codegen->_current_function->referenced_functions.end(), symbol.function->referenced_functions.begin(), symbol.function->referenced_functions.end(), std::back_inserter(referenced_functions));
+					std::set_union(current_function->referenced_functions.begin(), current_function->referenced_functions.end(), symbol_function->referenced_functions.begin(), symbol_function->referenced_functions.end(), std::back_inserter(referenced_functions));
 					const auto it = std::lower_bound(referenced_functions.begin(), referenced_functions.end(), symbol.id);
 					if (it == referenced_functions.end() || *it != symbol.id)
 						referenced_functions.insert(it, symbol.id);
-					_codegen->_current_function->referenced_functions = std::move(referenced_functions);
+					current_function->referenced_functions = std::move(referenced_functions);
 				}
 			}
 		}
@@ -1194,23 +1161,24 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			// Simply return the pointer to the variable, dereferencing is done on site where necessary
 			exp.reset_to_lvalue(location, symbol.id, symbol.type);
 
-			if (_codegen->_current_function != nullptr &&
+			function *const current_function = _codegen->_current_function;
+			if (current_function != nullptr &&
 				symbol.scope.level == symbol.scope.namespace_level &&
 				// Ignore invalid symbols that were added during error recovery
-				symbol.id != 0xFFFFFFFF)
+				symbol.id != UINT32_MAX)
 			{
 				// Keep track of any global sampler or storage objects referenced in the current function
 				if (symbol.type.is_sampler())
 				{
-					const auto it = std::lower_bound(_codegen->_current_function->referenced_samplers.begin(), _codegen->_current_function->referenced_samplers.end(), symbol.id);
-					if (it == _codegen->_current_function->referenced_samplers.end() || *it != symbol.id)
-						_codegen->_current_function->referenced_samplers.insert(it, symbol.id);
+					const auto it = std::lower_bound(current_function->referenced_samplers.begin(), current_function->referenced_samplers.end(), symbol.id);
+					if (it == current_function->referenced_samplers.end() || *it != symbol.id)
+						current_function->referenced_samplers.insert(it, symbol.id);
 				}
 				if (symbol.type.is_storage())
 				{
-					const auto it = std::lower_bound(_codegen->_current_function->referenced_storages.begin(), _codegen->_current_function->referenced_storages.end(), symbol.id);
-					if (it == _codegen->_current_function->referenced_storages.end() || *it != symbol.id)
-						_codegen->_current_function->referenced_storages.insert(it, symbol.id);
+					const auto it = std::lower_bound(current_function->referenced_storages.begin(), current_function->referenced_storages.end(), symbol.id);
+					if (it == current_function->referenced_storages.end() || *it != symbol.id)
+						current_function->referenced_storages.insert(it, symbol.id);
 				}
 			}
 		}
@@ -1222,7 +1190,7 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 		else
 		{
 			// Can only reference variables and constants by name, functions need to be called
-			error(location, 3005, "identifier '" + identifier + "' represents a function, not a variable");
+			error(location, 3005, '\'' + identifier + "': identifier represents a function, not a variable");
 			return false;
 		}
 	}
@@ -1235,14 +1203,20 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 		if (accept_postfix_op())
 		{
 			// Unary operators are only valid on basic types
-			if (!exp.type.is_scalar() && !exp.type.is_vector() && !exp.type.is_matrix())
+			if (!exp.type.is_numeric() || exp.type.is_array())
 			{
 				error(exp.location, 3022, "scalar, vector, or matrix expected");
 				return false;
 			}
+
 			if (exp.type.has(type::q_const) || !exp.is_lvalue)
 			{
 				error(exp.location, 3025, "l-value specifies const object");
+				return false;
+			}
+			if (exp.type.is_boolean())
+			{
+				error(exp.location, 3020, "operator cannot be used with a bool lvalue");
 				return false;
 			}
 
@@ -1276,7 +1250,7 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			}
 			else if (exp.type.is_array()) // Arrays do not have subscripts
 			{
-				error(location, 3018, "invalid subscript on array");
+				error(location, 3018, "invalid subscript '" + subscript + '\'');
 				return false;
 			}
 			else if (exp.type.is_vector())
@@ -1330,15 +1304,16 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			else if (exp.type.is_matrix())
 			{
 				const int length = static_cast<int>(subscript.size());
-				if (length < 3)
+				const int set = subscript[1] == 'm';
+				const int coefficient = !set;
+
+				if (length < 3 || length % (3 + set) != 0)
 				{
 					error(location, 3018, "invalid subscript '" + subscript + '\'');
 					return false;
 				}
 
 				signed char offsets[4] = { -1, -1, -1, -1 };
-				const int set = subscript[1] == 'm';
-				const int coefficient = !set;
 
 				for (int i = 0, j = 0; i < length; i += 3 + set, ++j)
 				{
@@ -1374,7 +1349,7 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 			}
 			else if (exp.type.is_struct())
 			{
-				const std::vector<member_type> &member_list = _codegen->get_struct(exp.type.struct_definition).member_list;
+				const std::vector<member_type> &member_list = exp.type.base_definition.struct_type->member_list;
 
 				// Find member with matching name is structure definition
 				const size_t member_index = std::find_if(member_list.begin(), member_list.end(),
@@ -1409,7 +1384,7 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				if (length > 1)
 				{
 					// Promote scalar to vector type using cast
-					auto target_type = exp.type;
+					type target_type = exp.type;
 					target_type.rows = static_cast<unsigned int>(length);
 
 					exp.add_cast_operation(target_type);
@@ -1440,11 +1415,15 @@ bool reshadefx::parser::parse_expression_unary(expression &exp)
 				return false;
 			}
 
+			// Indices are always integers
+			if (index_exp.type.is_boolean())
+				index_exp.add_cast_operation(type::t_int);
+
 			// Add index expression to current access chain
 			if (index_exp.is_constant)
 			{
-				// Check array bounds if known
-				if (exp.type.is_bounded_array() && index_exp.constant.as_uint[0] >= exp.type.array_length)
+				// Check array bounds if known (indexing a vector selects a component, indexing a matrix selects a row)
+				if ((exp.type.is_bounded_array() && index_exp.constant.as_uint[0] >= exp.type.array_length) || (!exp.type.is_array() && index_exp.constant.as_uint[0] >= exp.type.rows))
 				{
 					error(index_exp.location, 3504, "array index out of bounds");
 					return false;
@@ -1523,7 +1502,7 @@ bool reshadefx::parser::parse_expression_multary(expression &lhs_exp, unsigned i
 			if (precise)
 				rhs_exp.type.qualifiers |= type::q_precise;
 
-			// Parse the right hand side of the binary operation
+			// Parse right hand side of the binary operation
 			if (!parse_expression_multary(rhs_exp, right_precedence))
 				return false;
 
@@ -1537,25 +1516,28 @@ bool reshadefx::parser::parse_expression_multary(expression &lhs_exp, unsigned i
 				// Equality checks return a boolean value
 				is_bool_result = true;
 
-				// Cannot check equality between incompatible types
-				if (lhs_exp.type.is_array() || rhs_exp.type.is_array() || lhs_exp.type.struct_definition != rhs_exp.type.struct_definition)
+				// Cannot check equality of non-basic types
+				if (!lhs_exp.type.is_numeric() || lhs_exp.type.is_array() || !rhs_exp.type.is_numeric() || rhs_exp.type.is_array())
 				{
 					error(rhs_exp.location, 3020, "type mismatch");
 					return false;
 				}
 			}
-			else if (op == tokenid::ampersand || op == tokenid::pipe || op == tokenid::caret)
+			else if (op == tokenid::ampersand || op == tokenid::pipe || op == tokenid::caret || op == tokenid::less_less || op == tokenid::greater_greater)
 			{
+				// Shift operations keep the base type of the left hand side, so that e.g. an arithmetic right shift is not turned into a logical one
+				if (op == tokenid::less_less || op == tokenid::greater_greater)
+					type.base = lhs_exp.type.base;
 				if (type.is_boolean())
 					type.base = type::t_int;
 
-				// Cannot perform bitwise operations on non-integral types
-				if (!lhs_exp.type.is_integral())
+				// Cannot perform bitwise or shift operations on non-integral or non-basic types
+				if (!lhs_exp.type.is_integral() || !lhs_exp.type.is_numeric() || lhs_exp.type.is_array())
 				{
 					error(lhs_exp.location, 3082, "int or unsigned int type required");
 					return false;
 				}
-				if (!rhs_exp.type.is_integral())
+				if (!rhs_exp.type.is_integral() || !rhs_exp.type.is_numeric() || rhs_exp.type.is_array())
 				{
 					error(rhs_exp.location, 3082, "int or unsigned int type required");
 					return false;
@@ -1571,16 +1553,23 @@ bool reshadefx::parser::parse_expression_multary(expression &lhs_exp, unsigned i
 					type.base = type::t_int; // Arithmetic with boolean values treats the operands as integers
 
 				// Cannot perform arithmetic operations on non-basic types
-				if (!lhs_exp.type.is_scalar() && !lhs_exp.type.is_vector() && !lhs_exp.type.is_matrix())
+				if (!lhs_exp.type.is_numeric() || lhs_exp.type.is_array())
 				{
 					error(lhs_exp.location, 3022, "scalar, vector, or matrix expected");
 					return false;
 				}
-				if (!rhs_exp.type.is_scalar() && !rhs_exp.type.is_vector() && !rhs_exp.type.is_matrix())
+				if (!rhs_exp.type.is_numeric() || rhs_exp.type.is_array())
 				{
 					error(rhs_exp.location, 3022, "scalar, vector, or matrix expected");
 					return false;
 				}
+			}
+
+			// Matrices are always floating-point, so comparison and logical operators cannot be applied to them, since that would produce a boolean matrix
+			if (type.is_matrix() && (!type.is_floating_point() || is_bool_result))
+			{
+				error(lhs_exp.location, 3020, "operator cannot be used with a matrix");
+				return false;
 			}
 
 			// Perform implicit type conversion
@@ -1648,6 +1637,10 @@ bool reshadefx::parser::parse_expression_multary(expression &lhs_exp, unsigned i
 				return false;
 			}
 
+			// Load the condition right away, so that side effects of the values do not affect it
+			if (lhs_exp.is_lvalue)
+				lhs_exp.reset_to_rvalue(lhs_exp.location, _codegen->emit_load(lhs_exp, true), lhs_exp.type);
+
 #if RESHADEFX_SHORT_CIRCUIT
 			// Switch block to a new one before parsing first part in case it needs to be skipped during short-circuiting
 			const codegen::id merge_block = _codegen->create_block();
@@ -1667,6 +1660,10 @@ bool reshadefx::parser::parse_expression_multary(expression &lhs_exp, unsigned i
 			if (!parse_expression(true_exp))
 				return false;
 
+			// Load the first value right away, so that side effects of the second value do not affect it
+			if (true_exp.is_lvalue)
+				true_exp.reset_to_rvalue(true_exp.location, _codegen->emit_load(true_exp, true), true_exp.type);
+
 			if (!expect(':'))
 				return false;
 
@@ -1685,22 +1682,39 @@ bool reshadefx::parser::parse_expression_multary(expression &lhs_exp, unsigned i
 			if (!parse_expression_assignment(false_exp))
 				return false;
 
-			// Check that the condition dimension matches that of at least one side
-			if (lhs_exp.type.rows != true_exp.type.rows && lhs_exp.type.cols != true_exp.type.cols)
-			{
-				error(lhs_exp.location, 3020, "dimension of conditional does not match value");
-				return false;
-			}
-
 			// Check that the two value expressions can be converted between each other
-			if (true_exp.type.array_length != false_exp.type.array_length || true_exp.type.struct_definition != false_exp.type.struct_definition)
+			if (!true_exp.type.is_numeric() || true_exp.type.is_array() || !false_exp.type.is_numeric() || false_exp.type.is_array() || (true_exp.type.is_vector() && false_exp.type.is_matrix()) || (true_exp.type.is_matrix() && false_exp.type.is_vector()))
 			{
-				error(false_exp.location, 3020, "type mismatch between conditional values");
+				error(lhs_exp.location, 3020, "type mismatch between conditional values");
 				return false;
 			}
 
 			// Deduce the result base type based on implicit conversion rules
-			const type type = type::merge(true_exp.type, false_exp.type);
+			type type = type::merge(true_exp.type, false_exp.type);
+
+			// A vector condition selects per component, so the result has the dimension of the condition
+			if (lhs_exp.type.is_vector())
+			{
+				if (type.is_matrix() || type.rows > lhs_exp.type.rows)
+				{
+					error(lhs_exp.location, 3020, "dimension of conditional does not match value");
+					return false;
+				}
+
+				type.rows = lhs_exp.type.rows;
+				type.cols = 1;
+
+				if (!true_exp.type.is_scalar() && true_exp.type.components() < type.components())
+				{
+					error(true_exp.location, 3017, "cannot implicitly convert from '" + true_exp.type.description() + "' to '" + type.description() + '\'');
+					return false;
+				}
+				if (!false_exp.type.is_scalar() && false_exp.type.components() < type.components())
+				{
+					error(false_exp.location, 3017, "cannot implicitly convert from '" + false_exp.type.description() + "' to '" + type.description() + '\'');
+					return false;
+				}
+			}
 
 			if (true_exp.type.components() > type.components())
 				warning(true_exp.location, 3206, "implicit truncation of vector type");
@@ -1711,8 +1725,8 @@ bool reshadefx::parser::parse_expression_multary(expression &lhs_exp, unsigned i
 			// Reset block to left-hand side since the load of the condition value has to happen in there
 			_codegen->set_block(condition_block);
 #else
-			// The conditional operator instruction expects the condition to be a boolean type
-			lhs_exp.add_cast_operation({ type::t_bool, type.rows, 1 });
+			// The conditional operator instruction expects the condition to be a boolean type (with the dimension of the result if that is a vector)
+			lhs_exp.add_cast_operation({ type::t_bool, type.is_matrix() ? 1 : type.rows, 1 });
 #endif
 			true_exp.add_cast_operation(type);
 			false_exp.add_cast_operation(type);
@@ -1768,8 +1782,78 @@ bool reshadefx::parser::parse_expression_assignment(expression &lhs_exp)
 
 		// Parse right hand side of the assignment expression
 		// This may be another assignment expression to support chains like "a = b = c = 0;"
-		if (!parse_expression_assignment(rhs_exp))
+		if (!parse_initializer_list(rhs_exp, lhs_exp.type))
 			return false;
+
+		// Check if this is an assignment with an additional arithmetic instruction
+		if (op != tokenid::equal)
+		{
+			// Deduce the result base type based on implicit conversion rules
+			type type = type::merge(lhs_exp.type, rhs_exp.type);
+
+			// Do some error checking depending on the operator
+			if (op == tokenid::ampersand_equal || op == tokenid::pipe_equal || op == tokenid::caret_equal || op == tokenid::less_less_equal || op == tokenid::greater_greater_equal)
+			{
+				// Shift operations keep the base type of the left hand side, so that e.g. an arithmetic right shift is not turned into a logical one
+				if (op == tokenid::less_less_equal || op == tokenid::greater_greater_equal)
+					type.base = lhs_exp.type.base;
+				if (type.is_boolean())
+					type.base = type::t_int;
+
+				// Cannot perform bitwise or shift operations on non-integral or non-basic types
+				if (!lhs_exp.type.is_integral() || !lhs_exp.type.is_numeric() || lhs_exp.type.is_array())
+				{
+					error(lhs_exp.location, 3082, "int or unsigned int type required");
+					return false;
+				}
+				if (!rhs_exp.type.is_integral() || !rhs_exp.type.is_numeric() || rhs_exp.type.is_array())
+				{
+					error(rhs_exp.location, 3082, "int or unsigned int type required");
+					return false;
+				}
+			}
+			else
+			{
+				if (type.is_boolean())
+					type.base = type::t_int; // Arithmetic with boolean values treats the operands as integers
+
+				// Cannot perform arithmetic operations on non-basic types
+				if (!lhs_exp.type.is_numeric() || lhs_exp.type.is_array())
+				{
+					error(lhs_exp.location, 3022, "scalar, vector, or matrix expected");
+					return false;
+				}
+				if (!rhs_exp.type.is_numeric() || rhs_exp.type.is_array())
+				{
+					error(rhs_exp.location, 3022, "scalar, vector, or matrix expected");
+					return false;
+				}
+			}
+
+			if (lhs_exp.type.is_boolean())
+			{
+				error(lhs_exp.location, 3020, "operator cannot be used with a bool lvalue");
+				return false;
+			}
+
+			// Perform implicit type conversion
+			if (lhs_exp.type.components() > type.components())
+				warning(lhs_exp.location, 3206, "implicit truncation of vector type");
+			if (rhs_exp.type.components() > type.components())
+				warning(rhs_exp.location, 3206, "implicit truncation of vector type");
+
+			expression lhs_value_exp = lhs_exp;
+			lhs_value_exp.add_cast_operation(type);
+			rhs_exp.add_cast_operation(type);
+
+			const codegen::id lhs_value = _codegen->emit_load(lhs_value_exp);
+			const codegen::id rhs_value = _codegen->emit_load(rhs_exp);
+
+			// Handle arithmetic assignment operation
+			const codegen::id result_value = _codegen->emit_binary_op(lhs_exp.location, op, type, lhs_value, rhs_value);
+
+			rhs_exp.reset_to_rvalue(lhs_exp.location, result_value, type);
+		}
 
 		// Check if the assignment is valid
 		if (lhs_exp.type.has(type::q_const) || !lhs_exp.is_lvalue)
@@ -1777,16 +1861,11 @@ bool reshadefx::parser::parse_expression_assignment(expression &lhs_exp)
 			error(lhs_exp.location, 3025, "l-value specifies const object");
 			return false;
 		}
-		if (!type::rank(lhs_exp.type, rhs_exp.type))
-		{
-			error(rhs_exp.location, 3020, "cannot convert these types (from " + rhs_exp.type.description() + " to " + lhs_exp.type.description() + ')');
-			return false;
-		}
 
-		// Cannot perform bitwise operations on non-integral types
-		if (!lhs_exp.type.is_integral() && (op == tokenid::ampersand_equal || op == tokenid::pipe_equal || op == tokenid::caret_equal))
+		// Allow vector promotion in assignments (filling in the last component)
+		if (!type::rank(rhs_exp.type, lhs_exp.type) && !type::rank(lhs_exp.type, rhs_exp.type))
 		{
-			error(lhs_exp.location, 3082, "int or unsigned int type required");
+			error(rhs_exp.location, 3017, "cannot convert from '" + rhs_exp.type.description() + "' to '" + lhs_exp.type.description() + '\'');
 			return false;
 		}
 
@@ -1796,23 +1875,164 @@ bool reshadefx::parser::parse_expression_assignment(expression &lhs_exp)
 
 		rhs_exp.add_cast_operation(lhs_exp.type);
 
-		codegen::id result_value = _codegen->emit_load(rhs_exp);
-
-		// Check if this is an assignment with an additional arithmetic instruction
-		if (op != tokenid::equal)
-		{
-			// Load value for modification
-			const codegen::id lhs_value = _codegen->emit_load(lhs_exp);
-
-			// Handle arithmetic assignment operation
-			result_value = _codegen->emit_binary_op(lhs_exp.location, op, lhs_exp.type, lhs_value, result_value);
-		}
+		const codegen::id result_value = _codegen->emit_load(rhs_exp);
 
 		// Write result back to variable
 		_codegen->emit_store(lhs_exp, result_value);
 
-		// Return the result value since you can write assignments within expressions
-		lhs_exp.reset_to_rvalue(lhs_exp.location, result_value, lhs_exp.type);
+		// The result of an assignment is the left hand side itself, which remains an l-value, so that it can be assigned to again (e.g. "(a += b) += c") or passed to an output parameter
+	}
+
+	return true;
+}
+
+bool reshadefx::parser::parse_initializer_list(expression &exp, type target_type)
+{
+	if (!accept('{'))
+		return parse_expression_assignment(exp);
+
+	unsigned int num_elements = 0;
+	if (target_type.is_array())
+		num_elements = target_type.array_length;
+	else if (target_type.is_struct())
+		num_elements = static_cast<unsigned int>(target_type.base_definition.struct_type->member_list.size());
+	else if (target_type.is_numeric())
+		num_elements = target_type.components();
+
+	target_type.qualifiers = 0;
+
+	const location location = _token.location;
+
+	if (accept('}'))
+	{
+		// The array size cannot be deduced from an empty list
+		if (target_type.is_unbounded_array())
+		{
+			error(location, 3074, "implicit array missing initial value");
+			return false;
+		}
+
+		// Only numeric and struct types can be zero initialized
+		if (num_elements == 0)
+		{
+			error(location, 3017, "initializer does not match type");
+			return false;
+		}
+
+		exp.reset_to_rvalue_constant(location, {}, target_type);
+		return true;
+	}
+
+	bool is_constant = true;
+	bool has_loaded_element = false;
+	std::vector<expression> elements;
+
+	while (!peek('}'))
+	{
+		// There should be a comma between elements
+		if (!elements.empty() && !expect(','))
+		{
+			consume_until('}');
+			return false;
+		}
+
+		// Initializer lists might contain a comma at the end, so break out of the loop if nothing follows afterwards
+		if (peek('}'))
+			break;
+
+		if (elements.size() >= num_elements)
+		{
+			error(location, 3017, "initializer does not match type");
+			consume_until('}');
+			return false;
+		}
+
+		type element_type = target_type;
+		{
+			const size_t element_index = elements.size();
+			if (target_type.is_array())
+				element_type.array_length = 0;
+			else if (target_type.is_struct())
+				element_type = target_type.base_definition.struct_type->member_list[element_index].type;
+			else
+				element_type.rows = element_type.cols = 1;
+		}
+
+		expression &element_exp = elements.emplace_back();
+		// Propagate precise qualifier to elements
+		if (exp.type.has(type::q_precise))
+			element_exp.type.qualifiers |= type::q_precise;
+
+		if (!parse_initializer_list(element_exp, element_type))
+		{
+			consume_until('}');
+			return false;
+		}
+
+		// Each element has to match the type it initializes exactly (without any implicit truncation, but with scalar promotion)
+		if (!type::rank(element_exp.type, element_type) || (element_exp.type.components() != element_type.components() && (!element_exp.type.is_scalar() || target_type.is_unbounded_array())))
+		{
+			error(element_exp.location, 3017, "initializer does not match type");
+			consume_until('}');
+			return false;
+		}
+
+		// Load the element right away, so that side effects of the following elements do not affect it
+		// The last element is loaded too if any previous one was, so that all elements are loaded the same way
+		if (element_exp.is_lvalue && (has_loaded_element || !peek('}')))
+		{
+			element_exp.reset_to_rvalue(element_exp.location, _codegen->emit_load(element_exp, true), element_exp.type);
+			has_loaded_element = true;
+		}
+
+		element_exp.add_cast_operation(element_type);
+
+		is_constant &= element_exp.is_constant; // Result is only constant if all arguments are constant
+	}
+
+	if (!expect('}'))
+		return false;
+
+	if (target_type.is_scalar())
+	{
+		exp = std::move(elements[0]);
+		return true;
+	}
+
+	// Deduce array size from the number of elements
+	if (target_type.is_unbounded_array())
+	{
+		target_type.array_length = static_cast<unsigned int>(elements.size());
+	}
+	else if (elements.size() != num_elements)
+	{
+		error(location, 3017, "initializer does not match type");
+		return false;
+	}
+
+	if (is_constant)
+	{
+		constant result = {};
+		if (target_type.is_array() || target_type.is_struct())
+			for (expression &element_exp : elements)
+				result.array_data.push_back(std::move(element_exp.constant));
+		else
+			for (size_t i = 0; i < elements.size(); ++i)
+				result.as_uint[i] = elements[i].constant.as_uint[0];
+
+		exp.reset_to_rvalue_constant(location, std::move(result), target_type);
+	}
+	else
+	{
+		// Resolve all access chains
+		for (expression &element_exp : elements)
+		{
+			const codegen::id element_value = _codegen->emit_load(element_exp);
+			element_exp.reset_to_rvalue(element_exp.location, element_value, element_exp.type);
+		}
+
+		const codegen::id result = _codegen->emit_construct(location, target_type, elements);
+		exp.reset_to_rvalue(location, result, target_type);
 	}
 
 	return true;

@@ -186,62 +186,68 @@ int main(int argc, char *argv[])
 	}
 
 	pp.add_macro_definition("__RESHADE__", std::to_string(VERSION_MAJOR * 10000 + VERSION_MINOR * 100 + VERSION_REVISION));
-	pp.add_macro_definition("__RESHADE_PERFORMANCE_MODE__", "0");
 	pp.add_macro_definition("BUFFER_WIDTH", buffer_width);
 	pp.add_macro_definition("BUFFER_HEIGHT", buffer_height);
 	pp.add_macro_definition("BUFFER_RCP_WIDTH", "(1.0 / BUFFER_WIDTH)");
 	pp.add_macro_definition("BUFFER_RCP_HEIGHT", "(1.0 / BUFFER_HEIGHT)");
+	pp.add_macro_definition("BUFFER_COLOR_SPACE", "1"); // reshade::api::color_space::srgb
+	pp.add_macro_definition("BUFFER_COLOR_FORMAT", "28"); // reshade::api::format::r8g8b8a8_unorm
+	pp.add_macro_definition("BUFFER_COLOR_BIT_DEPTH", "8");
 
 	if (!pp.append_file(source_file))
 	{
-		if (error_file == nullptr)
-			std::cerr << pp.errors() << std::endl;
-		else
+		if (error_file != nullptr)
 			std::ofstream(error_file) << pp.errors();
+		else
+			std::cerr << pp.errors() << std::endl;
 		return 2;
 	}
 
 	if (preprocess_file != nullptr)
 	{
-		if (std::strcmp(preprocess_file, "-") == 0)
-			std::cout << pp.output() << std::endl;
-		else
+		if (error_file != nullptr)
+			std::ofstream(error_file) << pp.errors();
+		else if (!pp.errors().empty())
+			std::cerr << pp.errors() << std::endl;
+
+		if (std::strcmp(preprocess_file, "-") != 0)
 			std::ofstream(preprocess_file) << pp.output();
+		else
+			std::cout << pp.output() << std::endl;
 		return 0;
 	}
 
-	std::unique_ptr<reshadefx::codegen> backend;
+	reshadefx::parser parser;
+  
 	if (generate_dxbc)
-		backend.reset(reshadefx::create_codegen_dxbc(shader_model, debug_info, spec_constants, optimization_level));
+		parser.set_codegen_dxbc(shader_model, debug_info, optimization_level);
 	else if (generate_hlsl)
-		backend.reset(reshadefx::create_codegen_hlsl(shader_model, debug_info, spec_constants));
+		parser.set_codegen_hlsl(shader_model, debug_info, spec_constants);
 	else if (generate_glsl)
-		backend.reset(reshadefx::create_codegen_glsl(vulkan_semantics, debug_info, spec_constants, false, invert_y_axis));
+		parser.set_codegen_glsl(vulkan_semantics, debug_info, spec_constants, false, invert_y_axis);
 	else if (generate_spirv)
-		backend.reset(reshadefx::create_codegen_spirv(vulkan_semantics, debug_info, spec_constants, false, invert_y_axis));
+		parser.set_codegen_spirv(vulkan_semantics, debug_info, spec_constants, false, invert_y_axis);
 	else
 		return 1;
 
-	reshadefx::parser parser;
-	if (!parser.parse(pp.output(), backend.get()))
+	if (!parser.parse(pp.output()))
 	{
-		if (error_file == nullptr)
-			std::cerr << pp.errors() << parser.errors() << std::endl;
-		else
+		if (error_file != nullptr)
 			std::ofstream(error_file) << pp.errors() << parser.errors();
+		else
+			std::cerr << pp.errors() << parser.errors() << std::endl;
 		return 2;
 	}
 
-	std::basic_string<char> code, assembly;
+	std::basic_string<char> code, assembly, errors;
 	if (entry_point_name != nullptr)
 	{
-		std::basic_string<char> errors;
-		if (!backend->assemble_code_for_entry_point(entry_point_name, code, assembly, errors))
+		if (!parser.output()->assemble_code_for_entry_point(entry_point_name, code, assembly, errors))
 		{
-			if (error_file == nullptr)
-				std::cerr << pp.errors() << parser.errors() << errors << std::endl;
-			else
+			if (error_file != nullptr)
 				std::ofstream(error_file) << pp.errors() << parser.errors() << errors;
+			else
+				std::cerr << pp.errors() << parser.errors() << errors << std::endl;
 			return 2;
 		}
 	}
@@ -253,22 +259,21 @@ int main(int argc, char *argv[])
 			return 1;
 		}
 
-		code = backend->finalize_code();
+		code = parser.output()->finalize_code();
 	}
+
+	if (error_file != nullptr)
+		std::ofstream(error_file) << pp.errors() << parser.errors() << errors;
+	else if (!pp.errors().empty() || !parser.errors().empty() || !errors.empty())
+		std::cerr << pp.errors() << parser.errors() << errors << std::endl;
 
 	if (output_file != nullptr)
-	{
 		std::ofstream(output_file, std::ios::binary).write(code.data(), code.size());
-	}
 	else
-	{
 		std::cout.write(code.data(), code.size()).flush();
-	}
 
 	if (assembly_file != nullptr)
-	{
 		std::ofstream(assembly_file, std::ios::binary).write(assembly.data(), assembly.size());
-	}
 
 	return 0;
 }

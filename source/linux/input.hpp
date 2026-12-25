@@ -14,9 +14,7 @@
 
 namespace reshade
 {
-	#if defined(__linux__)
 	class input_backend;
-	#endif
 
 	class input
 	{
@@ -85,8 +83,8 @@ namespace reshade
 			key_f8 = 0x77, // VK_F8
 			key_f9 = 0x78, // VK_F9
 			key_f10 = 0x79, // VK_F10
-			key_f11 = 0x80, // VK_F11
-			key_f12 = 0x81, // VK_F12
+			key_f11 = 0x7A, // VK_F11
+			key_f12 = 0x7B, // VK_F12
 
 			key_numpad_0 = 0x60, // VK_NUMPAD0
 			key_numpad_1 = 0x61, // VK_NUMPAD1
@@ -119,33 +117,22 @@ namespace reshade
 		using window_handle = void *;
 
 		explicit input(window_handle window);
-	#if defined(__linux__)
 		~input();
-	#endif
 
 		/// <summary>
-		/// Registers a window using raw input with the input manager.
-		/// </summary>
-		/// <param name="window">Window handle of the target window.</param>
-		/// <param name="no_legacy_keyboard"><c>true</c> if 'RIDEV_NOLEGACY' is set for the keyboard device, <c>false</c> otherwise.</param>
-		/// <param name="no_legacy_mouse"><c>true</c> if 'RIDEV_NOLEGACY' is set for the mouse device, <c>false</c> otherwise.</param>
-		static void register_window_with_raw_input(window_handle window, bool no_legacy_keyboard, bool no_legacy_mouse);
-		/// <summary>
-		/// Registers a window using normal input window messages with the input manager.
+		/// Gets the input manager for the specified window.
 		/// </summary>
 		/// <param name="window">Window handle of the target window.</param>
 		/// <returns>Pointer to the input manager registered for this <paramref name="window"/>.</returns>
 		static std::shared_ptr<input> register_window(window_handle window);
 		bool try_acquire_primary_handler();
 		void release_primary_handler();
-#if defined(__linux__)
 		enum class wsi_kind { wayland, xcb, xlib };
 		static void register_surface(window_handle window, wsi_kind kind, void *display, uintptr_t vulkan_surface, unsigned int width, unsigned int height);
 		static void unregister_surface(window_handle window, uintptr_t vulkan_surface);
 
 		static const char *get_clipboard_text(void *user_data);
 		static void set_clipboard_text(void *user_data, const char *text);
-#endif
 
 		// Before accessing input data with any of the member functions below, first call "lock()" and keep the returned object alive while accessing it.
 
@@ -183,19 +170,16 @@ namespace reshade
 		/// </summary>
 		void block_mouse_input(bool enable);
 		bool is_blocking_mouse_input() const { return _block_mouse; }
-		static bool is_blocking_any_mouse_input(window_handle window = nullptr);
 		/// <summary>
 		/// Set to <see langword="true"/> to prevent keyboard input window messages from reaching the application.
 		/// </summary>
 		void block_keyboard_input(bool enable);
 		bool is_blocking_keyboard_input() const { return _block_keyboard; }
-		static bool is_blocking_any_keyboard_input(window_handle window = nullptr);
 		/// <summary>
 		/// Set to <see langword="true"/> to prevent 'SetCursorPos' calls from warping the cursor to a new position.
 		/// </summary>
 		void block_mouse_cursor_warping(bool enable);
 		bool is_blocking_mouse_cursor_warping() const { return _block_cursor_warping; }
-#if defined(__linux__)
 		bool is_mouse_position_valid() const;
 		bool needs_overlay_cursor() const;
 		void set_overlay_cursor(int cursor);
@@ -204,8 +188,6 @@ namespace reshade
 		void set_pointer_capture(std::vector<capture_rect> regions) { _pointer_capture = std::move(regions); }
 		struct key_transition { unsigned int key; bool down; };
 		const std::vector<key_transition> &key_transitions() const { return _key_transitions; }
-#endif
-		static bool is_blocking_any_mouse_cursor_warping();
 
 		/// <summary>
 		/// Locks access to the input data so it cannot be modified in another thread.
@@ -219,27 +201,7 @@ namespace reshade
 		/// </summary>
 		void next_frame();
 
-		/// <summary>
-		/// Generates a human-friendly text representation of the specified <paramref name="keycode"/>.
-		/// </summary>
-		/// <param name="keycode">Virtual key code to use.</param>
-		static std::string key_name(unsigned int keycode);
-		/// <summary>
-		/// Generates a human-friendly text representation of the specified <paramref name="key"/> shortcut.
-		/// </summary>
-		/// <param name="key">Key shortcut, consisting of [virtual key code, Ctrl, Shift, Alt].</param>
-		static std::string key_name(const unsigned int key[4]);
-
-		/// <summary>
-		/// Internal window message procedure. This looks for input messages and updates state for the corresponding windows accordingly.
-		/// </summary>
-		/// <param name="message_data">Pointer to a <see cref="MSG"/> with the message data.</param>
-		/// <returns><see langword="true"/> if the called should ignore this message, or <see langword="false"/> if it should pass it on to the application.</returns>
-		static bool handle_window_message(const void *message_data);
-
 	private:
-		static bool is_keyboard_layout_german();
-
 		std::recursive_mutex _mutex;
 		window_handle _window;
 		bool _block_mouse = false;
@@ -254,7 +216,6 @@ namespace reshade
 		unsigned int _last_mouse_position[2] = {};
 		uint64_t _frame_count = 0; // Keep track of frame count to identify windows with a lot of rendering
 		std::wstring _text_input;
-	#if defined(__linux__)
 		static constexpr uint8_t key_pressed_in_frame = 0x10;
 		static constexpr uint8_t key_released_in_frame = 0x20;
 
@@ -264,69 +225,5 @@ namespace reshade
 		input_backend *_backend = nullptr;
 
 		friend class input_backend;
-	#endif
-	};
-
-	class input_gamepad
-	{
-	public:
-		enum button
-		{
-			button_a = 0x1000,
-			button_b = 0x2000,
-			button_x = 0x4000,
-			button_y = 0x8000,
-			button_dpad_up = 0x0001,
-			button_dpad_down = 0x0002,
-			button_dpad_left = 0x0004,
-			button_dpad_right = 0x0008,
-			button_back = 0x0020,
-			button_start = 0x0010,
-			button_left_thumb = 0x0040,
-			button_right_thumb = 0x0080,
-			button_left_shoulder = 0x0100,
-			button_right_shoulder = 0x0200,
-		};
-
-		explicit input_gamepad();
-
-		/// <summary>
-		/// Loads XInput and creates or gets the gamepad input manager singleton.
-		/// </summary>
-		/// <returns>Pointer to the input manager.</returns>
-		static std::shared_ptr<input_gamepad> load();
-
-		/// <summary>
-		/// Gets the connection status of the gamepad.
-		/// </summary>
-		bool is_connected() const { return _last_packet_num != 0; }
-
-		bool is_button_down(unsigned int button) const;
-		bool is_button_pressed(unsigned int button) const;
-		bool is_button_released(unsigned int button) const;
-
-		auto left_thumb_axis_x() const { return _left_thumb_axis_x; }
-		auto left_thumb_axis_y() const { return _left_thumb_axis_y; }
-		auto right_thumb_axis_x() const { return _right_thumb_axis_x; }
-		auto right_thumb_axis_y() const { return _right_thumb_axis_y; }
-
-		auto left_trigger_position() const { return _left_trigger; }
-		auto right_trigger_position() const { return _right_trigger; }
-
-		/// <summary>
-		/// Notifies the gamepad input manager to advance a frame.
-		/// </summary>
-		void next_frame();
-
-	private:
-		uint16_t _buttons = 0;
-		uint16_t _last_buttons = 0;
-		float _left_trigger = 0.0f;
-		float _right_trigger = 0.0f;
-		float _left_thumb_axis_x = 0.0f;
-		float _left_thumb_axis_y = 0.0f;
-		float _right_thumb_axis_x = 0.0f;
-		float _right_thumb_axis_y = 0.0f;
-		uint32_t _last_packet_num = 0;
 	};
 }

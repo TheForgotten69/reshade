@@ -11,7 +11,9 @@
 #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
 #include "com_utils.hpp"
 #include "hook_manager.hpp"
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 
 using reshade::d3d9::to_handle;
 
@@ -20,39 +22,6 @@ extern thread_local bool g_in_dxgi_runtime;
 
 extern void dump_and_modify_present_parameters(D3DPRESENT_PARAMETERS &pp, IDirect3D9 *d3d, UINT adapter_index, HWND focus_window);
 extern void dump_and_modify_present_parameters(D3DPRESENT_PARAMETERS &pp, D3DDISPLAYMODEEX &fullscreen_desc, IDirect3D9 *d3d, UINT adapter_index, HWND focus_window);
-
-const reshade::api::subresource_box *convert_rect_to_box(const RECT *rect, reshade::api::subresource_box &box)
-{
-	if (rect == nullptr)
-		return nullptr;
-
-	assert(rect->left >= 0 && rect->top >= 0 && rect->right >= 0 && rect->bottom >= 0);
-
-	box.left = static_cast<uint32_t>(rect->left);
-	box.top = static_cast<uint32_t>(rect->top);
-	box.front = 0;
-	box.right = static_cast<uint32_t>(rect->right);
-	box.bottom = static_cast<uint32_t>(rect->bottom);
-	box.back = 1;
-
-	return &box;
-}
-const reshade::api::subresource_box *convert_rect_to_box(const POINT *point, LONG width, LONG height, reshade::api::subresource_box &box)
-{
-	if (point == nullptr)
-		return nullptr;
-
-	assert(point->x >= 0 && point->y >= 0 && width >= 0 && height >= 0);
-
-	box.left = static_cast<uint32_t>(point->x);
-	box.top = static_cast<uint32_t>(point->y);
-	box.front = 0;
-	box.right = static_cast<uint32_t>(point->x + width);
-	box.bottom = static_cast<uint32_t>(point->y + height);
-	box.back = 1;
-
-	return &box;
-}
 
 Direct3DDevice9::Direct3DDevice9(IDirect3DDevice9   *original, bool use_software_rendering) :
 	device_impl(original),
@@ -154,8 +123,9 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::QueryInterface(REFIID riid, void **pp
 
 	if (riid == __uuidof(IDirect3DDevice9On12))
 	{
-		if (_d3d9on12_device != nullptr)
-			return _d3d9on12_device->QueryInterface(riid, ppvObj);
+		if (_d3d9on12_device == nullptr)
+			return E_NOINTERFACE;
+		return _d3d9on12_device->QueryInterface(riid, ppvObj);
 	}
 
 	// Unimplemented interfaces:
@@ -371,7 +341,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::Present(const RECT *pSourceRect, cons
 
 	const HRESULT hr = _orig->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
 
-	_implicit_swapchain->on_finish_present(hr);
+	_implicit_swapchain->on_finish_present(hr, 0);
 
 	return hr;
 }
@@ -1007,18 +977,18 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::UpdateSurface(IDirect3DSurface9 *pSrc
 
 		if (pSrcRect != nullptr)
 		{
-			convert_rect_to_box(pDstPoint, pSrcRect->right - pSrcRect->left, pSrcRect->bottom - pSrcRect->top, dst_box);
+			reshade::d3d9::convert_rect_to_subresource_box(pDstPoint, pSrcRect->right - pSrcRect->left, pSrcRect->bottom - pSrcRect->top, dst_box);
 		}
 		else
 		{
 			D3DSURFACE_DESC desc;
 			pSrcSurface->GetDesc(&desc);
 
-			convert_rect_to_box(pDstPoint, desc.Width, desc.Height, dst_box);
+			reshade::d3d9::convert_rect_to_subresource_box(pDstPoint, desc.Width, desc.Height, dst_box);
 		}
 
 		if (reshade::invoke_addon_event<reshade::addon_event::copy_texture_region>(this,
-				src_resource, src_subresource, convert_rect_to_box(pSrcRect, src_box),
+				src_resource, src_subresource, reshade::d3d9::convert_rect_to_subresource_box(pSrcRect, src_box),
 				dst_resource, dst_subresource, pDstPoint != nullptr ? &dst_box : nullptr, reshade::api::filter_mode::min_mag_mip_point))
 			return D3D_OK;
 	}
@@ -1101,15 +1071,15 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::StretchRect(IDirect3DSurface9 *pSrcSu
 		if (desc.MultiSampleType == D3DMULTISAMPLE_NONE)
 		{
 			if (reshade::invoke_addon_event<reshade::addon_event::copy_texture_region>(this,
-					src_resource, src_subresource, convert_rect_to_box(pSrcRect, src_box),
-					dst_resource, dst_subresource, convert_rect_to_box(pDstRect, dst_box),
+					src_resource, src_subresource, reshade::d3d9::convert_rect_to_subresource_box(pSrcRect, src_box),
+					dst_resource, dst_subresource, reshade::d3d9::convert_rect_to_subresource_box(pDstRect, dst_box),
 					Filter == D3DTEXF_NONE || Filter == D3DTEXF_POINT ? reshade::api::filter_mode::min_mag_mip_point : reshade::api::filter_mode::min_mag_mip_linear))
 				return D3D_OK;
 		}
 		else
 		{
 			if (reshade::invoke_addon_event<reshade::addon_event::resolve_texture_region>(this,
-					src_resource, src_subresource, convert_rect_to_box(pSrcRect, src_box),
+					src_resource, src_subresource, reshade::d3d9::convert_rect_to_subresource_box(pSrcRect, src_box),
 					dst_resource, dst_subresource, static_cast<uint32_t>(pDstRect != nullptr ? pDstRect->left : 0), static_cast<uint32_t>(pDstRect != nullptr ? pDstRect->top : 0), 0,
 					reshade::d3d9::convert_format(desc.Format)))
 				return D3D_OK;
@@ -1163,7 +1133,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::CreateOffscreenPlainSurface(UINT Widt
 			this,
 			desc,
 			nullptr,
-			reshade::api::resource_usage::render_target,
+			reshade::api::resource_usage::general,
 			reshade::api::resource { reinterpret_cast<uintptr_t>(surface) });
 		reshade::invoke_addon_event<reshade::addon_event::init_resource_view>(
 			this,
@@ -1341,7 +1311,15 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::EndScene()
 	reshade::invoke_addon_event<reshade::addon_event::execute_command_list>(this, this);
 #endif
 
-	return _orig->EndScene();
+	const HRESULT hr = _orig->EndScene();
+#if RESHADE_ADDON
+	if (SUCCEEDED(hr))
+	{
+		reshade::invoke_addon_event<reshade::addon_event::finish_execute_command_list>(this, this);
+	}
+#endif
+
+	return hr;
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice9::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil)
 {
@@ -1504,14 +1482,17 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::SetRenderState(D3DRENDERSTATETYPE Sta
 			{
 				com_ptr<IDirect3DSurface9> surface;
 				_orig->GetDepthStencilSurface(&surface);
-				com_ptr<IDirect3DBaseTexture9> texture;
-				_orig->GetTexture(0, &texture);
+				if (surface != nullptr)
+				{
+					com_ptr<IDirect3DBaseTexture9> texture;
+					_orig->GetTexture(0, &texture);
 
-				uint32_t src_subresource;
-				const reshade::api::resource src_resource = get_resource_from_view(to_handle(surface.get()), &src_subresource);
-				const reshade::api::resource dst_resource = to_handle(texture.get());
+					uint32_t src_subresource;
+					const reshade::api::resource src_resource = get_resource_from_view(to_handle(surface.get()), &src_subresource);
+					const reshade::api::resource dst_resource = to_handle(texture.get());
 
-				reshade::invoke_addon_event<reshade::addon_event::resolve_texture_region>(this, src_resource, src_subresource, nullptr, dst_resource, 0, 0, 0, 0, reshade::api::format::unknown);
+					reshade::invoke_addon_event<reshade::addon_event::resolve_texture_region>(this, src_resource, src_subresource, nullptr, dst_resource, 0, 0, 0, 0, reshade::api::format::unknown);
+				}
 				return hr;
 			}
 			if (Value == MAKEFOURCC('A', '2', 'M', '0') || Value == MAKEFOURCC('A', '2', 'M', '1'))
@@ -1668,14 +1649,12 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::DrawPrimitive(D3DPRIMITIVETYPE Primit
 	if (PrimitiveType != _current_prim_type)
 	{
 		_current_prim_type = PrimitiveType;
-#endif
 #if RESHADE_ADDON >= 2
 		const reshade::api::dynamic_state state = reshade::api::dynamic_state::primitive_topology;
 		const uint32_t value = static_cast<uint32_t>(reshade::d3d9::convert_primitive_topology(PrimitiveType));
 
 		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline_states>(this, 1, &state, &value);
 #endif
-#if RESHADE_ADDON
 	}
 
 	if (reshade::invoke_addon_event<reshade::addon_event::draw>(this, reshade::d3d9::calc_vertex_from_prim_count(PrimitiveType, PrimitiveCount), 1, StartVertex, 0))
@@ -1690,14 +1669,12 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::DrawIndexedPrimitive(D3DPRIMITIVETYPE
 	if (PrimitiveType != _current_prim_type)
 	{
 		_current_prim_type = PrimitiveType;
-#endif
 #if RESHADE_ADDON >= 2
 		const reshade::api::dynamic_state state = reshade::api::dynamic_state::primitive_topology;
 		const uint32_t value = static_cast<uint32_t>(reshade::d3d9::convert_primitive_topology(PrimitiveType));
 
 		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline_states>(this, 1, &state, &value);
 #endif
-#if RESHADE_ADDON
 	}
 
 	if (reshade::invoke_addon_event<reshade::addon_event::draw_indexed>(this, reshade::d3d9::calc_vertex_from_prim_count(PrimitiveType, PrimitiveCount), 1, StartIndex, BaseVertexIndex, 0))
@@ -1743,14 +1720,12 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::DrawPrimitiveUP(D3DPRIMITIVETYPE Prim
 	if (PrimitiveType != _current_prim_type)
 	{
 		_current_prim_type = PrimitiveType;
-#endif
 #if RESHADE_ADDON >= 2
 		const reshade::api::dynamic_state state = reshade::api::dynamic_state::primitive_topology;
 		const uint32_t value = static_cast<uint32_t>(reshade::d3d9::convert_primitive_topology(PrimitiveType));
 
 		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline_states>(this, 1, &state, &value);
 #endif
-#if RESHADE_ADDON
 	}
 
 	if (reshade::invoke_addon_event<reshade::addon_event::draw>(this, vertex_count, 1, 0, 0))
@@ -1780,7 +1755,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::DrawIndexedPrimitiveUP(D3DPRIMITIVETY
 	if (reshade::has_addon_event<reshade::addon_event::bind_vertex_buffers>() ||
 		reshade::has_addon_event<reshade::addon_event::bind_index_buffer>())
 	{
-		const uint32_t vertex_buffer_size = NumVertices * VertexStreamZeroStride;
+		const uint32_t vertex_buffer_size = (MinVertexIndex + NumVertices) * VertexStreamZeroStride;
 		const uint32_t index_size = (IndexDataFormat == D3DFMT_INDEX32) ? 4 : 2;
 		const uint32_t index_buffer_size = index_count * index_size;
 
@@ -1827,14 +1802,12 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::DrawIndexedPrimitiveUP(D3DPRIMITIVETY
 	if (PrimitiveType != _current_prim_type)
 	{
 		_current_prim_type = PrimitiveType;
-#endif
 #if RESHADE_ADDON >= 2
 		const reshade::api::dynamic_state state = reshade::api::dynamic_state::primitive_topology;
 		const uint32_t value = static_cast<uint32_t>(reshade::d3d9::convert_primitive_topology(PrimitiveType));
 
 		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline_states>(this, 1, &state, &value);
 #endif
-#if RESHADE_ADDON
 	}
 
 	if (reshade::invoke_addon_event<reshade::addon_event::draw_indexed>(this, index_count, 1, 0, 0, 0))
@@ -1911,9 +1884,10 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::CreateVertexDeclaration(const D3DVERT
 
 	if (reshade::invoke_addon_event<reshade::addon_event::create_pipeline>(this, _global_pipeline_layout, static_cast<uint32_t>(std::size(subobjects)), subobjects))
 	{
-		internal_desc.reserve(desc.size());
+		internal_desc.reserve(desc.size() + 1);
 		for (size_t i = 0; i < desc.size(); ++i)
 			reshade::d3d9::convert_input_element(desc[i], internal_desc.emplace_back());
+		internal_desc.push_back(D3DDECL_END());
 
 		pVertexElements = internal_desc.data();
 	}
@@ -2319,7 +2293,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice9::PresentEx(const RECT *pSourceRect, co
 
 	const HRESULT hr = static_cast<IDirect3DDevice9Ex *>(_orig)->PresentEx(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
 
-	_implicit_swapchain->on_finish_present(hr);
+	_implicit_swapchain->on_finish_present(hr, dwFlags);
 
 	return hr;
 }
@@ -2655,7 +2629,7 @@ void Direct3DDevice9::on_init()
 void Direct3DDevice9::on_reset()
 {
 #if RESHADE_ADDON >= 2
-	resize_primitive_up_buffers(0, 0, D3DFMT_UNKNOWN);
+	resize_primitive_up_buffers(0, 0, 0);
 #endif
 
 	reset_auto_depth_stencil();
@@ -2666,8 +2640,12 @@ void Direct3DDevice9::on_reset()
 
 	for (DWORD i = 0; i < _caps.MaxSimultaneousTextures; ++i)
 		_orig->SetTexture(i, nullptr);
+	_orig->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
+	_orig->SetTexture(D3DVERTEXTEXTURESAMPLER1, nullptr);
+	_orig->SetTexture(D3DVERTEXTEXTURESAMPLER2, nullptr);
+	_orig->SetTexture(D3DVERTEXTEXTURESAMPLER3, nullptr);
 	for (DWORD i = 0; i < _caps.MaxStreams; ++i)
-		_orig->SetStreamSource(0, nullptr, 0, 0);
+		_orig->SetStreamSource(i, nullptr, 0, 0);
 	_orig->SetIndices(nullptr);
 
 	// It is not allowed to unset the first render target, so simply create a temporary dummy to replace the current one with
@@ -2785,6 +2763,7 @@ void Direct3DDevice9::resize_primitive_up_buffers(UINT vertex_buffer_size, UINT 
 		{
 			reshade::invoke_addon_event<reshade::addon_event::destroy_resource>(this, _primitive_up_vertex_buffer);
 			device_impl::destroy_resource(_primitive_up_vertex_buffer);
+			_primitive_up_vertex_buffer = {};
 		}
 
 		vertex_buffer_desc.buffer.size = vertex_buffer_size;
@@ -2805,12 +2784,13 @@ void Direct3DDevice9::resize_primitive_up_buffers(UINT vertex_buffer_size, UINT 
 	if (_primitive_up_index_buffer != 0)
 		index_buffer_desc = device_impl::get_resource_desc(_primitive_up_index_buffer);
 
-	if (reset || index_buffer_size > index_buffer_desc.buffer.size || index_size != index_buffer_desc.buffer.structured.stride)
+	if (reset || (index_buffer_size != 0 && (index_buffer_size > index_buffer_desc.buffer.size || index_size != index_buffer_desc.buffer.structured.stride)))
 	{
 		if (_primitive_up_index_buffer != 0)
 		{
 			reshade::invoke_addon_event<reshade::addon_event::destroy_resource>(this, _primitive_up_index_buffer);
 			device_impl::destroy_resource(_primitive_up_index_buffer);
+			_primitive_up_index_buffer = {};
 		}
 
 		index_buffer_desc.buffer.size = index_buffer_size;

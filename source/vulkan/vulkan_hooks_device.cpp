@@ -12,9 +12,12 @@
 #ifdef RESHADE_TEST_APPLICATION
 #include "hook_manager.hpp"
 #endif
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 #include "lockfree_linear_map.hpp"
 #include "process_environment.hpp"
+#include <vector>
 #include <cstring> // std::strcmp, std::strncmp
 #include <algorithm> // std::find_if, std::min
 #include <mutex>
@@ -22,8 +25,10 @@
 #include <string>
 #include <unordered_map>
 
+#ifdef _WIN32
 // Set during Vulkan device creation and presentation, to avoid hooking internal D3D devices created e.g. by NVIDIA Ansel, Optimus or layered DXGI swap chain
 extern thread_local bool g_in_dxgi_runtime;
+#endif
 
 extern lockfree_linear_map<void *, vulkan_instance, 16> g_vulkan_instances;
 lockfree_linear_map<void *, reshade::vulkan::device_impl *, 8> g_vulkan_devices;
@@ -290,55 +295,30 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 	if (trampoline == nullptr) // Unable to resolve next 'vkCreateDevice' function in the call chain
 		return VK_ERROR_INITIALIZATION_FAILED;
 
+	const auto enum_queue_families = instance.dispatch_table.GetPhysicalDeviceQueueFamilyProperties;
+	const auto enum_device_extensions = instance.dispatch_table.EnumerateDeviceExtensionProperties;
+	if (instance.dispatch_table.GetPhysicalDeviceProperties == nullptr || enum_queue_families == nullptr || enum_device_extensions == nullptr)
+		return VK_ERROR_INITIALIZATION_FAILED;
+
 	reshade::log::message(reshade::log::level::info, "> Dumping enabled device extensions:");
 	for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
 		reshade::log::message(reshade::log::level::info, "  %s", pCreateInfo->ppEnabledExtensionNames[i]);
 
-	const auto enum_queue_families = instance.dispatch_table.GetPhysicalDeviceQueueFamilyProperties;
-	const auto enum_device_extensions = instance.dispatch_table.EnumerateDeviceExtensionProperties;
-	if (enum_queue_families == nullptr || enum_device_extensions == nullptr)
-		return VK_ERROR_INITIALIZATION_FAILED;
-
-	VkPhysicalDeviceFeatures enabled_features = {};
-	const VkPhysicalDeviceFeatures2 *const features2 = find_in_structure_chain<VkPhysicalDeviceFeatures2>(
-		pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-	if (features2 != nullptr) // The features from the structure chain take precedence
-		enabled_features = features2->features;
-	else if (pCreateInfo->pEnabledFeatures != nullptr)
-		enabled_features = *pCreateInfo->pEnabledFeatures;
-
-	std::vector<const char *> enabled_extensions;
-	enabled_extensions.reserve(pCreateInfo->enabledExtensionCount);
 	bool force_buffer_device_address = false;
-	bool force_optical_flow = false;
 #if defined(__linux__)
+	bool force_optical_flow = false;
+	optical_flow_features flow_features { structure_type_optical_flow_features };
 	const std::vector<std::string> requested_extensions = requested_device_extensions();
 #endif
-	for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
-		enabled_extensions.push_back(pCreateInfo->ppEnabledExtensionNames[i]);
 
-	struct
+	// The instance API version is the highest the application targets, but the device may only support a lower one (see https://docs.vulkan.org/refpages/latest/refpages/source/VkApplicationInfo.html#_description)
+	uint32_t api_version = instance.api_version;
 	{
-		uint32_t host_query_reset : 1;
-		uint32_t timeline_semaphore : 1;
-		uint32_t buffer_device_address : 1;
-		uint32_t dynamic_rendering : 1;
-		uint32_t extended_dynamic_state : 1;
-		uint32_t push_descriptor : 1;
-		uint32_t host_image_copy : 1;
-		uint32_t custom_border_color : 1;
-		uint32_t conservative_rasterization : 1;
-		uint32_t ray_tracing : 1;
-		uint32_t descriptor_indexing : 1;
+		VkPhysicalDeviceProperties device_props = {};
+		instance.dispatch_table.GetPhysicalDeviceProperties(physicalDevice, &device_props);
+		api_version = std::min(api_version, device_props.apiVersion);
+	}
 
-		VkPhysicalDeviceHostQueryResetFeatures host_query_reset_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES };
-		VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
-		VkPhysicalDeviceBufferDeviceAddressFeatures buffer_device_address_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
-		VkPhysicalDevicePrivateDataFeatures private_data_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES };
-		VkPhysicalDeviceDynamicRenderingFeatures dynamic_rendering_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
-		VkPhysicalDeviceMaintenance5Features maintenance5_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES };
-		VkPhysicalDeviceHostImageCopyFeatures host_image_copy_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES };
-	} ext = {};
 	std::vector<VkQueueFamilyProperties> queue_families;
 	uint32_t graphics_queue_family_index = std::numeric_limits<uint32_t>::max();
 
@@ -364,6 +344,56 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 			}
 		}
 	}
+
+	VkPhysicalDeviceFeatures enabled_features = {};
+	const VkPhysicalDeviceFeatures2 *const features2 = find_in_structure_chain<VkPhysicalDeviceFeatures2>(
+		pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+	if (features2 != nullptr) // The features from the structure chain take precedence
+		enabled_features = features2->features;
+	else if (pCreateInfo->pEnabledFeatures != nullptr)
+		enabled_features = *pCreateInfo->pEnabledFeatures;
+
+	std::vector<const char *> enabled_extensions;
+	enabled_extensions.reserve(pCreateInfo->enabledExtensionCount);
+	for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
+		enabled_extensions.push_back(pCreateInfo->ppEnabledExtensionNames[i]);
+
+	const auto is_extension_enabled = [&enabled_extensions](const char *name) {
+		return std::find_if(enabled_extensions.cbegin(), enabled_extensions.cend(),
+			[name](const char *enabled_name) { return std::strcmp(enabled_name, name) == 0; }) != enabled_extensions.cend();
+	};
+
+	struct
+	{
+		VkBool32 host_query_reset = VK_FALSE;
+		VkBool32 timeline_semaphore = VK_FALSE;
+		VkBool32 buffer_device_address = VK_FALSE;
+		VkBool32 copy_commands2 = VK_FALSE;
+		VkBool32 dynamic_rendering = VK_FALSE;
+		VkBool32 extended_dynamic_state = VK_FALSE;
+		VkBool32 maintenance5 = VK_FALSE;
+		VkBool32 push_descriptor = VK_FALSE;
+		VkBool32 custom_border_color = VK_FALSE;
+		VkBool32 conservative_rasterization = VK_FALSE;
+		VkBool32 ray_tracing = VK_FALSE;
+		VkBool32 descriptor_indexing = VK_FALSE;
+		VkBool32 maintenance10 = VK_FALSE;
+
+		VkPhysicalDeviceHostQueryResetFeatures host_query_reset_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES };
+		VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
+		VkPhysicalDeviceBufferDeviceAddressFeatures buffer_device_address_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
+		VkPhysicalDevicePrivateDataFeatures private_data_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES };
+		VkPhysicalDeviceDynamicRenderingFeatures dynamic_rendering_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+#if VK_EXT_extended_dynamic_state
+		VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended_dynamic_state_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+#endif
+#if VK_KHR_maintenance5
+		VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
+#endif
+#if VK_KHR_maintenance10
+		VkPhysicalDeviceMaintenance10FeaturesKHR maintenance10_features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_FEATURES_KHR };
+#endif
+	} ext;
 
 	{
 		uint32_t num_device_extensions = 0;
@@ -403,26 +433,29 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 		enabled_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
 
 		// Enable extensions that ReShade requires
-		if (instance.api_version < VK_API_VERSION_1_2)
+		if (api_version < VK_API_VERSION_1_2)
 		{
-#if VK_KHR_timeline_semaphore
-			ext.timeline_semaphore =
-				add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, true);
-#endif
-
 #if VK_EXT_host_query_reset
 			ext.host_query_reset =
 				add_extension(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, false);
 #endif
+#if VK_KHR_timeline_semaphore
+			ext.timeline_semaphore =
+				add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, true);
+#endif
 		}
 
-		if (instance.api_version < VK_API_VERSION_1_3)
+		if (api_version < VK_API_VERSION_1_3)
 		{
 #if VK_EXT_private_data
 			if (!add_extension(VK_EXT_PRIVATE_DATA_EXTENSION_NAME, true))
 #endif
 				return VK_ERROR_EXTENSION_NOT_PRESENT;
 
+#if VK_KHR_copy_commands2
+			ext.copy_commands2 =
+				add_extension(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME, false);
+#endif
 #if VK_KHR_dynamic_rendering
 			ext.dynamic_rendering =
 				add_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, false) &&
@@ -430,43 +463,40 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 				add_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, false) &&
 				add_extension(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, false);
 #endif
-
 #if VK_EXT_extended_dynamic_state
 			ext.extended_dynamic_state =
 				add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, false);
 #endif
 		}
 
-		if (instance.api_version < VK_API_VERSION_1_4)
+		if (api_version < VK_API_VERSION_1_4)
 		{
-			add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, true);
-
-#if VK_EXT_host_image_copy
-			ext.host_image_copy =
-				add_extension(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, false) &&
-				// Add extensions that are required by VK_EXT_host_image_copy when not using the core variant
-				add_extension(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME, false) &&
-				add_extension(VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME, false);
+#if VK_KHR_maintenance5
+			ext.maintenance5 =
+				add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, false);
 #endif
 		}
 
+		{
 #if VK_KHR_push_descriptor
-		ext.push_descriptor =
-			add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, false);
+			ext.push_descriptor =
+				add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, false);
 #endif
-
 #if VK_EXT_external_memory_host
-		if (instance.api_version >= VK_API_VERSION_1_1)
-			add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, false);
+			if (api_version >= VK_API_VERSION_1_1)
+				add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, false);
 #endif
-
 #if VK_KHR_external_memory_win32
-		add_extension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, false);
+			add_extension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, false);
 #endif
+#if VK_KHR_maintenance10
+			ext.maintenance10 =
+				add_extension(VK_KHR_MAINTENANCE_10_EXTENSION_NAME, false);
+#endif
+		}
 
 		// Check if the device is used for presenting
-		if (std::find_if(enabled_extensions.cbegin(), enabled_extensions.cend(),
-				[](const char *name) { return std::strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0; }) == enabled_extensions.cend())
+		if (!is_extension_enabled(VK_KHR_SWAPCHAIN_EXTENSION_NAME))
 		{
 			reshade::log::message(reshade::log::level::warning, "Skipping device because it is not created with the \"" VK_KHR_SWAPCHAIN_EXTENSION_NAME "\" extension.");
 
@@ -479,8 +509,8 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 		}
 		else
 		{
+#ifdef _WIN32
 			// No Man's Sky initializes OpenVR before loading Vulkan (and therefore before loading ReShade), so need to manually install OpenVR hooks now when used
-#if defined(_WIN32)
 			extern void check_and_init_openvr_hooks();
 			check_and_init_openvr_hooks();
 #endif
@@ -505,7 +535,7 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 						reshade::log::message(reshade::log::level::warning, "Add-on requested buffer device address, which this device does not support.");
 						continue;
 					}
-					if (instance.api_version < VK_API_VERSION_1_2 && !add_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, false))
+					if (api_version < VK_API_VERSION_1_2 && !add_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, false))
 						continue;
 					force_buffer_device_address = true;
 					continue;
@@ -604,189 +634,161 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 	else
 		create_info.pEnabledFeatures = &enabled_features;
 
-	if (const auto existing_vulkan_12_features = find_in_structure_chain<VkPhysicalDeviceVulkan12Features>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES))
 	{
-		assert(instance.api_version >= VK_API_VERSION_1_2);
+		// These helpers can be used with feature structures that have a single boolean as the first member after 'pNext'
+		const auto use_bool_feature = [pCreateInfo, &create_info](auto &temp_features, VkBool32 &flag) {
+			if (const auto existing_features = find_in_structure_chain<VkBaseInStructure>(pCreateInfo->pNext, temp_features.sType))
+			{
+				flag = *reinterpret_cast<const VkBool32 *>(existing_features + 1);
+			}
+			else if (flag)
+			{
+				append_to_structure_chain(&create_info, &temp_features);
+				*reinterpret_cast<VkBool32 *>(reinterpret_cast<VkBaseInStructure *>(&temp_features) + 1) = VK_TRUE;
+			}
+		};
+		const auto force_bool_feature = [pCreateInfo, &create_info](auto &temp_features) {
+			if (const auto existing_features = find_in_structure_chain<VkBaseInStructure>(pCreateInfo->pNext, temp_features.sType))
+			{
+				*const_cast<VkBool32 *>(reinterpret_cast<const VkBool32 *>(existing_features + 1)) = VK_TRUE;
+			}
+			else
+			{
+				append_to_structure_chain(&create_info, &temp_features);
+				*reinterpret_cast<VkBool32 *>(reinterpret_cast<VkBaseInStructure *>(&temp_features) + 1) = VK_TRUE;
+			}
+		};
 
-		ext.host_query_reset = existing_vulkan_12_features->hostQueryReset;
-		// Force enable timeline semaphore support (used for effect runtime present/graphics queue synchronization in case of present from compute, e.g. in Indiana Jones and the Great Circle and DOOM Eternal)
-		ext.timeline_semaphore = const_cast<VkPhysicalDeviceVulkan12Features *>(existing_vulkan_12_features)->timelineSemaphore = VK_TRUE;
-		ext.descriptor_indexing = existing_vulkan_12_features->descriptorIndexing;
-		if (force_buffer_device_address)
-			const_cast<VkPhysicalDeviceVulkan12Features *>(existing_vulkan_12_features)->bufferDeviceAddress = VK_TRUE;
-		ext.buffer_device_address = existing_vulkan_12_features->bufferDeviceAddress;
-	}
-	else
-	{
-		if (const auto existing_host_query_reset_features = find_in_structure_chain<VkPhysicalDeviceHostQueryResetFeatures>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES))
+		if (const auto existing_vulkan_12_features = find_in_structure_chain<VkPhysicalDeviceVulkan12Features>(
+				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES))
 		{
-			ext.host_query_reset = existing_host_query_reset_features->hostQueryReset;
-		}
-		else if (ext.host_query_reset)
-		{
-			append_to_structure_chain(&create_info, &ext.host_query_reset_features);
-			ext.host_query_reset_features.hostQueryReset = VK_TRUE;
-		}
+			assert(api_version >= VK_API_VERSION_1_2);
 
-		if (const auto existing_timeline_semaphore_features = find_in_structure_chain<VkPhysicalDeviceTimelineSemaphoreFeatures>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES))
-		{
-			ext.timeline_semaphore = const_cast<VkPhysicalDeviceTimelineSemaphoreFeatures *>(existing_timeline_semaphore_features)->timelineSemaphore = VK_TRUE;
-		}
-		else if (ext.timeline_semaphore || instance.api_version >= VK_API_VERSION_1_2)
-		{
-			append_to_structure_chain(&create_info, &ext.timeline_semaphore_features);
-			ext.timeline_semaphore_features.timelineSemaphore = VK_TRUE;
-			ext.timeline_semaphore = 1;
-		}
-
-		if (const auto existing_buffer_device_address_features = find_in_structure_chain<VkPhysicalDeviceBufferDeviceAddressFeatures>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES))
-		{
+			// Support for 'hostQueryReset' and 'timelineSemaphore' is mandatory in Vulkan 1.2 (see https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements)
+			ext.host_query_reset = const_cast<VkPhysicalDeviceVulkan12Features *>(existing_vulkan_12_features)->hostQueryReset = VK_TRUE;
+			// Force enable timeline semaphore support (used for effect runtime present/graphics queue synchronization in case of present from compute, e.g. in Indiana Jones and the Great Circle and DOOM Eternal)
+			ext.timeline_semaphore = const_cast<VkPhysicalDeviceVulkan12Features *>(existing_vulkan_12_features)->timelineSemaphore = VK_TRUE;
+			ext.descriptor_indexing = existing_vulkan_12_features->descriptorIndexing;
 			if (force_buffer_device_address)
-				const_cast<VkPhysicalDeviceBufferDeviceAddressFeatures *>(existing_buffer_device_address_features)->bufferDeviceAddress = VK_TRUE;
-			ext.buffer_device_address = existing_buffer_device_address_features->bufferDeviceAddress;
-		}
-		else if (ext.buffer_device_address || force_buffer_device_address)
-		{
-			ext.buffer_device_address = 1;
-			append_to_structure_chain(&create_info, &ext.buffer_device_address_features);
-			ext.buffer_device_address_features.bufferDeviceAddress = VK_TRUE;
-		}
+				const_cast<VkPhysicalDeviceVulkan12Features *>(existing_vulkan_12_features)->bufferDeviceAddress = VK_TRUE;
+			ext.buffer_device_address = existing_vulkan_12_features->bufferDeviceAddress;
 
-		if (const auto existing_descriptor_indexing_features = find_in_structure_chain<VkPhysicalDeviceDescriptorIndexingFeatures>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES))
-		{
-			ext.descriptor_indexing = existing_descriptor_indexing_features->descriptorBindingPartiallyBound || existing_descriptor_indexing_features->descriptorBindingUniformBufferUpdateAfterBind || existing_descriptor_indexing_features->descriptorBindingSampledImageUpdateAfterBind || existing_descriptor_indexing_features->descriptorBindingStorageImageUpdateAfterBind || existing_descriptor_indexing_features->descriptorBindingStorageBufferUpdateAfterBind || existing_descriptor_indexing_features->descriptorBindingUniformTexelBufferUpdateAfterBind || existing_descriptor_indexing_features->descriptorBindingStorageTexelBufferUpdateAfterBind || existing_descriptor_indexing_features->descriptorBindingUpdateUnusedWhilePending || existing_descriptor_indexing_features->descriptorBindingVariableDescriptorCount || existing_descriptor_indexing_features->runtimeDescriptorArray ? 1 : 0;
-		}
-	}
-
-	if (const auto existing_vulkan_13_features = find_in_structure_chain<VkPhysicalDeviceVulkan13Features>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES))
-	{
-		assert(instance.api_version >= VK_API_VERSION_1_3);
-
-		const_cast<VkPhysicalDeviceVulkan13Features *>(existing_vulkan_13_features)->privateData = VK_TRUE;
-
-		ext.dynamic_rendering = existing_vulkan_13_features->dynamicRendering;
-	}
-	else
-	{
-		if (const auto existing_private_data_features = find_in_structure_chain<VkPhysicalDevicePrivateDataFeatures>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES))
-		{
-			const_cast<VkPhysicalDevicePrivateDataFeatures *>(existing_private_data_features)->privateData = VK_TRUE;
+			// Enable Vulkan memory model device scope if it is not, since it is required by atomics in generated SPIR-V code for effects
+			if (existing_vulkan_12_features->vulkanMemoryModel)
+				const_cast<VkPhysicalDeviceVulkan12Features *>(existing_vulkan_12_features)->vulkanMemoryModelDeviceScope = VK_TRUE;
 		}
 		else
 		{
-			append_to_structure_chain(&create_info, &ext.private_data_features);
-			ext.private_data_features.privateData = VK_TRUE;
+			use_bool_feature(ext.host_query_reset_features, ext.host_query_reset);
+
+			ext.timeline_semaphore |= api_version >= VK_API_VERSION_1_2;
+			if (ext.timeline_semaphore)
+				force_bool_feature(ext.timeline_semaphore_features);
+
+			if (const auto existing_descriptor_indexing_features = find_in_structure_chain<VkPhysicalDeviceDescriptorIndexingFeatures>(
+					pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES))
+				ext.descriptor_indexing =
+					existing_descriptor_indexing_features->descriptorBindingPartiallyBound ||
+					existing_descriptor_indexing_features->descriptorBindingUniformBufferUpdateAfterBind ||
+					existing_descriptor_indexing_features->descriptorBindingSampledImageUpdateAfterBind ||
+					existing_descriptor_indexing_features->descriptorBindingStorageImageUpdateAfterBind ||
+					existing_descriptor_indexing_features->descriptorBindingStorageBufferUpdateAfterBind ||
+					existing_descriptor_indexing_features->descriptorBindingUniformTexelBufferUpdateAfterBind ||
+					existing_descriptor_indexing_features->descriptorBindingStorageTexelBufferUpdateAfterBind ||
+					existing_descriptor_indexing_features->descriptorBindingUpdateUnusedWhilePending ||
+					existing_descriptor_indexing_features->descriptorBindingVariableDescriptorCount ||
+					existing_descriptor_indexing_features->runtimeDescriptorArray ? 1 : 0;
+
+			ext.buffer_device_address |= force_buffer_device_address;
+			if (force_buffer_device_address)
+				force_bool_feature(ext.buffer_device_address_features);
+			else
+				use_bool_feature(ext.buffer_device_address_features, ext.buffer_device_address);
+
+			if (const auto existing_memory_model_features = find_in_structure_chain<VkPhysicalDeviceVulkanMemoryModelFeatures>(
+					pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES))
+			{
+				if (existing_memory_model_features->vulkanMemoryModel)
+					const_cast<VkPhysicalDeviceVulkanMemoryModelFeatures *>(existing_memory_model_features)->vulkanMemoryModelDeviceScope = VK_TRUE;
+			}
 		}
 
-		if (const auto existing_dynamic_rendering_features = find_in_structure_chain<VkPhysicalDeviceDynamicRenderingFeatures>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES))
+		if (const auto existing_vulkan_13_features = find_in_structure_chain<VkPhysicalDeviceVulkan13Features>(
+				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES))
 		{
-			ext.dynamic_rendering = existing_dynamic_rendering_features->dynamicRendering;
-		}
-		else if (ext.dynamic_rendering)
-		{
-			append_to_structure_chain(&create_info, &ext.dynamic_rendering_features);
-			ext.dynamic_rendering_features.dynamicRendering = VK_TRUE;
-		}
-	}
+			assert(api_version >= VK_API_VERSION_1_3);
 
-	if (const auto existing_vulkan_14_features = find_in_structure_chain<VkPhysicalDeviceVulkan14Features>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES))
-	{
-		assert(instance.api_version >= VK_API_VERSION_1_4);
-
-		const_cast<VkPhysicalDeviceVulkan14Features *>(existing_vulkan_14_features)->maintenance5 = VK_TRUE;
-		if (ext.push_descriptor)
-			const_cast<VkPhysicalDeviceVulkan14Features *>(existing_vulkan_14_features)->pushDescriptor = VK_TRUE;
-
-		ext.host_image_copy = existing_vulkan_14_features->hostImageCopy;
-	}
-	else
-	{
-		if (const auto existing_maintenance5_features = find_in_structure_chain<VkPhysicalDeviceMaintenance5Features>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES))
-		{
-			const_cast<VkPhysicalDeviceMaintenance5Features *>(existing_maintenance5_features)->maintenance5 = VK_TRUE;
+			// Support for 'privateData' and 'dynamicRendering' is mandatory in Vulkan 1.3 (see https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements)
+			const_cast<VkPhysicalDeviceVulkan13Features *>(existing_vulkan_13_features)->privateData = VK_TRUE;
+			ext.dynamic_rendering = const_cast<VkPhysicalDeviceVulkan13Features *>(existing_vulkan_13_features)->dynamicRendering = VK_TRUE;
+			ext.extended_dynamic_state = VK_TRUE;
 		}
 		else
 		{
-			append_to_structure_chain(&create_info, &ext.maintenance5_features);
-			ext.maintenance5_features.maintenance5 = VK_TRUE;
-		}
+			force_bool_feature(ext.private_data_features);
 
-		if (const auto existing_host_image_copy_features = find_in_structure_chain<VkPhysicalDeviceHostImageCopyFeatures>(
-				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES))
-		{
-			ext.host_image_copy = existing_host_image_copy_features->hostImageCopy;
-		}
-		else if (ext.host_image_copy)
-		{
-			append_to_structure_chain(&create_info, &ext.host_image_copy_features);
-			ext.host_image_copy_features.hostImageCopy = VK_TRUE;
-		}
-	}
+			use_bool_feature(ext.dynamic_rendering_features, ext.dynamic_rendering);
 
-#if defined(__linux__)
-	optical_flow_features flow_features { structure_type_optical_flow_features };
-	if (force_optical_flow)
-	{
-		if (const auto existing_flow_features = find_in_structure_chain<optical_flow_features>(pCreateInfo->pNext, structure_type_optical_flow_features))
-		{
-			const_cast<optical_flow_features *>(existing_flow_features)->opticalFlow = VK_TRUE;
-		}
-		else
-		{
-			append_to_structure_chain(&create_info, &flow_features);
-			flow_features.opticalFlow = VK_TRUE;
-		}
-	}
-#endif
-
-	// Enable Vulkan memory model device scope if it is not, since it is required by atomics in generated SPIR-V code for effects
-	if (const auto existing_memory_model_features = find_in_structure_chain<VkPhysicalDeviceVulkanMemoryModelFeatures>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES))
-	{
-		const_cast<VkPhysicalDeviceVulkanMemoryModelFeatures *>(existing_memory_model_features)->vulkanMemoryModel = VK_TRUE;
-		const_cast<VkPhysicalDeviceVulkanMemoryModelFeatures *>(existing_memory_model_features)->vulkanMemoryModelDeviceScope = VK_TRUE;
-	}
-
-#if VK_EXT_custom_border_color
-	if (const auto existing_custom_border_features = find_in_structure_chain<VkPhysicalDeviceCustomBorderColorFeaturesEXT>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT))
-	{
-		ext.custom_border_color = existing_custom_border_features->customBorderColors;
-	}
-#endif
-
+			if (api_version >= VK_API_VERSION_1_3) // Extended dynamic state is core in Vulkan 1.3
+				ext.extended_dynamic_state = VK_TRUE;
 #if VK_EXT_extended_dynamic_state
-	if (const auto existing_extended_dynamic_state_features = find_in_structure_chain<VkPhysicalDeviceExtendedDynamicStateFeaturesEXT>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT))
-	{
-		ext.extended_dynamic_state = existing_extended_dynamic_state_features->extendedDynamicState;
-	}
+			else
+				use_bool_feature(ext.extended_dynamic_state_features, ext.extended_dynamic_state);
 #endif
+		}
 
-#if VK_KHR_acceleration_structure && VK_KHR_ray_tracing_pipeline
-	if (const auto existing_ray_tracing_features = find_in_structure_chain<VkPhysicalDeviceRayTracingPipelineFeaturesKHR>(
-			pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR))
-	{
-		ext.ray_tracing = existing_ray_tracing_features->rayTracingPipeline;
-	}
+		if (const auto existing_vulkan_14_features = find_in_structure_chain<VkPhysicalDeviceVulkan14Features>(
+				pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES))
+		{
+			assert(api_version >= VK_API_VERSION_1_4);
+
+			// Support for 'maintenance5' and 'pushDescriptor' is mandatory in Vulkan 1.4 (see https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements)
+			ext.maintenance5 = const_cast<VkPhysicalDeviceVulkan14Features *>(existing_vulkan_14_features)->maintenance5 = VK_TRUE;
+			ext.push_descriptor = const_cast<VkPhysicalDeviceVulkan14Features *>(existing_vulkan_14_features)->pushDescriptor = VK_TRUE;
+		}
+		else
+		{
+#if VK_KHR_maintenance5
+			if (ext.maintenance5)
+				force_bool_feature(ext.maintenance5_features);
 #endif
+		}
+
+		{
+#if VK_EXT_custom_border_color
+			if (const auto existing_custom_border_color_features = find_in_structure_chain<VkPhysicalDeviceCustomBorderColorFeaturesEXT>(
+					pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT))
+				ext.custom_border_color = existing_custom_border_color_features->customBorderColors;
+#endif
+#if VK_EXT_conservative_rasterization
+			ext.conservative_rasterization = is_extension_enabled(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+#endif
+#if VK_KHR_ray_tracing_pipeline
+			if (const auto existing_ray_tracing_pipeline_features = find_in_structure_chain<VkPhysicalDeviceRayTracingPipelineFeaturesKHR>(
+					pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR))
+				ext.ray_tracing = existing_ray_tracing_pipeline_features->rayTracingPipeline;
+#endif
+#if VK_KHR_maintenance10
+			if (ext.maintenance10)
+				force_bool_feature(ext.maintenance10_features);
+#endif
+#if defined(__linux__)
+			if (force_optical_flow)
+				force_bool_feature(flow_features);
+#endif
+		}
+	}
 	#pragma endregion
 
 	// Continue calling down the chain
+#ifdef _WIN32
 	assert(!g_in_dxgi_runtime);
 	g_in_dxgi_runtime = true;
+#endif
 	const VkResult result = trampoline(physicalDevice, &create_info, pAllocator, pDevice);
+#ifdef _WIN32
 	g_in_dxgi_runtime = false;
+#endif
 	if (result < VK_SUCCESS)
 	{
 		reshade::log::message(reshade::log::level::warning, "vkCreateDevice failed with error code %d.", static_cast<int>(result));
@@ -842,126 +844,128 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 		}, &device);
 
 	#pragma region Initialize features and extensions
-#if VK_KHR_buffer_device_address
-	device.dispatch_table.KHR_buffer_device_address &= ext.buffer_device_address;
+	GladVulkanContext &vk = device.dispatch_table;
+
+#if VK_EXT_host_query_reset
+	vk.EXT_host_query_reset &= ext.host_query_reset;
 #endif
 #if VK_KHR_timeline_semaphore
-	device.dispatch_table.KHR_timeline_semaphore &= ext.timeline_semaphore;
+	vk.KHR_timeline_semaphore &= ext.timeline_semaphore;
 #endif
-#if VK_KHR_dynamic_rendering
-	device.dispatch_table.KHR_dynamic_rendering &= ext.dynamic_rendering;
-#endif
-#if VK_KHR_push_descriptor
-	device.dispatch_table.KHR_push_descriptor &= ext.push_descriptor;
-#endif
-#if VK_KHR_ray_tracing_pipeline
-	device.dispatch_table.KHR_ray_tracing_pipeline &= ext.ray_tracing;
-#endif
-#if VK_KHR_acceleration_structure
-	device.dispatch_table.KHR_acceleration_structure &= ext.ray_tracing;
-#endif
-#if VK_EXT_host_query_reset
-	device.dispatch_table.EXT_host_query_reset &= ext.host_query_reset;
-#endif
-#if VK_EXT_extended_dynamic_state
-	device.dispatch_table.EXT_extended_dynamic_state &= ext.extended_dynamic_state;
-#endif
-#if VK_EXT_host_image_copy
-	device.dispatch_table.EXT_host_image_copy &= ext.host_image_copy;
-#endif
-#if VK_EXT_custom_border_color
-	device.dispatch_table.EXT_custom_border_color &= ext.custom_border_color;
-#endif
-#if VK_EXT_conservative_rasterization
-	device.dispatch_table.EXT_conservative_rasterization &= ext.conservative_rasterization;
-#endif
-#if VK_EXT_descriptor_indexing
-	device.dispatch_table.EXT_descriptor_indexing &= ext.descriptor_indexing;
-#endif
-
-	if (instance.api_version < VK_API_VERSION_1_2)
-	{
-		device.dispatch_table.VERSION_1_2 = 0;
-
 #if VK_KHR_buffer_device_address
-		device.dispatch_table.GetBufferDeviceAddress = device.dispatch_table.GetBufferDeviceAddressKHR;
-#endif
-#if VK_KHR_draw_indirect_count
-		device.dispatch_table.CmdDrawIndirectCount = device.dispatch_table.CmdDrawIndirectCountKHR;
-		device.dispatch_table.CmdDrawIndexedIndirectCount = device.dispatch_table.CmdDrawIndexedIndirectCountKHR;
-#endif
-#if VK_KHR_create_renderpass2
-		device.dispatch_table.CreateRenderPass2 = device.dispatch_table.CreateRenderPass2KHR;
-		device.dispatch_table.CmdBeginRenderPass2 = device.dispatch_table.CmdBeginRenderPass2KHR;
-		device.dispatch_table.CmdNextSubpass2 = device.dispatch_table.CmdNextSubpass2KHR;
-		device.dispatch_table.CmdEndRenderPass2 = device.dispatch_table.CmdEndRenderPass2KHR;
-#endif
-#if VK_KHR_timeline_semaphore
-		device.dispatch_table.GetSemaphoreCounterValue = device.dispatch_table.GetSemaphoreCounterValueKHR;
-		device.dispatch_table.WaitSemaphores = device.dispatch_table.WaitSemaphoresKHR;
-		device.dispatch_table.SignalSemaphore = device.dispatch_table.SignalSemaphoreKHR;
-#endif
-#if VK_EXT_host_query_reset
-		device.dispatch_table.ResetQueryPool = device.dispatch_table.ResetQueryPoolEXT;
-#endif
-	}
-
-	if (instance.api_version < VK_API_VERSION_1_3)
-	{
-		device.dispatch_table.VERSION_1_3 = 0;
-
-#if VK_KHR_dynamic_rendering
-		device.dispatch_table.CmdBeginRendering = device.dispatch_table.CmdBeginRenderingKHR;
-		device.dispatch_table.CmdEndRendering = device.dispatch_table.CmdEndRenderingKHR;
-#endif
-#if VK_KHR_synchronization2
-		device.dispatch_table.CmdPipelineBarrier2 = device.dispatch_table.CmdPipelineBarrier2KHR;
-		device.dispatch_table.CmdWriteTimestamp2 = device.dispatch_table.CmdWriteTimestamp2KHR;
-		device.dispatch_table.QueueSubmit2 = device.dispatch_table.QueueSubmit2KHR;
+	vk.KHR_buffer_device_address &= ext.buffer_device_address;
 #endif
 #if VK_KHR_copy_commands2
-		device.dispatch_table.CmdCopyBuffer2 = device.dispatch_table.CmdCopyBuffer2KHR;
-		device.dispatch_table.CmdCopyImage2 = device.dispatch_table.CmdCopyImage2KHR;
-		device.dispatch_table.CmdCopyBufferToImage2 = device.dispatch_table.CmdCopyBufferToImage2KHR;
-		device.dispatch_table.CmdCopyImageToBuffer2 = device.dispatch_table.CmdCopyImageToBuffer2KHR;
-		device.dispatch_table.CmdBlitImage2 = device.dispatch_table.CmdBlitImage2KHR;
-		device.dispatch_table.CmdResolveImage2 = device.dispatch_table.CmdResolveImage2KHR;
+	vk.KHR_copy_commands2 &= ext.copy_commands2;
+#endif
+#if VK_KHR_dynamic_rendering
+	vk.KHR_dynamic_rendering &= ext.dynamic_rendering;
 #endif
 #if VK_EXT_extended_dynamic_state
-		device.dispatch_table.CmdSetCullMode = device.dispatch_table.CmdSetCullModeEXT;
-		device.dispatch_table.CmdSetFrontFace = device.dispatch_table.CmdSetFrontFaceEXT;
-		device.dispatch_table.CmdSetPrimitiveTopology = device.dispatch_table.CmdSetPrimitiveTopologyEXT;
-		device.dispatch_table.CmdSetViewportWithCount = device.dispatch_table.CmdSetViewportWithCountEXT;
-		device.dispatch_table.CmdSetScissorWithCount = device.dispatch_table.CmdSetScissorWithCountEXT;
-		device.dispatch_table.CmdBindVertexBuffers2 = device.dispatch_table.CmdBindVertexBuffers2EXT;
-		device.dispatch_table.CmdSetDepthTestEnable = device.dispatch_table.CmdSetDepthTestEnableEXT;
-		device.dispatch_table.CmdSetDepthWriteEnable = device.dispatch_table.CmdSetDepthWriteEnableEXT;
-		device.dispatch_table.CmdSetDepthCompareOp = device.dispatch_table.CmdSetDepthCompareOpEXT;
-		device.dispatch_table.CmdSetDepthBoundsTestEnable = device.dispatch_table.CmdSetDepthBoundsTestEnableEXT;
-		device.dispatch_table.CmdSetStencilTestEnable = device.dispatch_table.CmdSetStencilTestEnableEXT;
-		device.dispatch_table.CmdSetStencilOp = device.dispatch_table.CmdSetStencilOpEXT;
+	vk.EXT_extended_dynamic_state &= ext.extended_dynamic_state;
 #endif
-#if VK_EXT_private_data
-		device.dispatch_table.CreatePrivateDataSlot = device.dispatch_table.CreatePrivateDataSlotEXT;
-		device.dispatch_table.DestroyPrivateDataSlot = device.dispatch_table.DestroyPrivateDataSlotEXT;
-		device.dispatch_table.GetPrivateData = device.dispatch_table.GetPrivateDataEXT;
-		device.dispatch_table.SetPrivateData = device.dispatch_table.SetPrivateDataEXT;
+#if VK_KHR_maintenance5
+	vk.KHR_maintenance5 = ext.maintenance5;
+#endif
+#if VK_KHR_push_descriptor
+	vk.KHR_push_descriptor &= ext.push_descriptor;
+#endif
+#if VK_EXT_custom_border_color
+	vk.EXT_custom_border_color &= ext.custom_border_color;
+#endif
+#if VK_EXT_conservative_rasterization
+	vk.EXT_conservative_rasterization &= ext.conservative_rasterization;
+#endif
+#if VK_KHR_ray_tracing_pipeline
+	vk.KHR_ray_tracing_pipeline &= ext.ray_tracing;
+#endif
+#if VK_KHR_acceleration_structure
+	vk.KHR_acceleration_structure &= ext.ray_tracing;
+#endif
+#if VK_EXT_descriptor_indexing
+	vk.EXT_descriptor_indexing &= ext.descriptor_indexing;
+#endif
+#if VK_KHR_maintenance10
+	vk.KHR_maintenance10 = ext.maintenance10;
+#endif
+
+	if (api_version < VK_API_VERSION_1_2)
+	{
+		vk.VERSION_1_2 = 0;
+
+#if VK_EXT_host_query_reset
+		vk.ResetQueryPool = vk.ResetQueryPoolEXT;
+#endif
+#if VK_KHR_timeline_semaphore
+		vk.GetSemaphoreCounterValue = vk.GetSemaphoreCounterValueKHR;
+		vk.WaitSemaphores = vk.WaitSemaphoresKHR;
+		vk.SignalSemaphore = vk.SignalSemaphoreKHR;
+#endif
+#if VK_KHR_buffer_device_address
+		vk.GetBufferDeviceAddress = vk.GetBufferDeviceAddressKHR;
+#endif
+#if VK_KHR_create_renderpass2
+		vk.CreateRenderPass2 = vk.CreateRenderPass2KHR;
+		vk.CmdBeginRenderPass2 = vk.CmdBeginRenderPass2KHR;
+		vk.CmdNextSubpass2 = vk.CmdNextSubpass2KHR;
+		vk.CmdEndRenderPass2 = vk.CmdEndRenderPass2KHR;
+#endif
+#if VK_KHR_draw_indirect_count
+		vk.CmdDrawIndirectCount = vk.CmdDrawIndirectCountKHR;
+		vk.CmdDrawIndexedIndirectCount = vk.CmdDrawIndexedIndirectCountKHR;
 #endif
 	}
 
-	if (instance.api_version < VK_API_VERSION_1_4)
+	if (api_version < VK_API_VERSION_1_3)
 	{
-		device.dispatch_table.VERSION_1_4 = 0;
+		vk.VERSION_1_3 = 0;
+
+#if VK_EXT_private_data
+		vk.CreatePrivateDataSlot = vk.CreatePrivateDataSlotEXT;
+		vk.DestroyPrivateDataSlot = vk.DestroyPrivateDataSlotEXT;
+		vk.GetPrivateData = vk.GetPrivateDataEXT;
+		vk.SetPrivateData = vk.SetPrivateDataEXT;
+#endif
+#if VK_KHR_dynamic_rendering
+		vk.CmdBeginRendering = vk.CmdBeginRenderingKHR;
+		vk.CmdEndRendering = vk.CmdEndRenderingKHR;
+#endif
+#if VK_KHR_synchronization2
+		vk.CmdPipelineBarrier2 = vk.CmdPipelineBarrier2KHR;
+		vk.CmdWriteTimestamp2 = vk.CmdWriteTimestamp2KHR;
+		vk.QueueSubmit2 = vk.QueueSubmit2KHR;
+#endif
+#if VK_KHR_copy_commands2
+		vk.CmdCopyBuffer2 = vk.CmdCopyBuffer2KHR;
+		vk.CmdCopyImage2 = vk.CmdCopyImage2KHR;
+		vk.CmdCopyBufferToImage2 = vk.CmdCopyBufferToImage2KHR;
+		vk.CmdCopyImageToBuffer2 = vk.CmdCopyImageToBuffer2KHR;
+		vk.CmdBlitImage2 = vk.CmdBlitImage2KHR;
+		vk.CmdResolveImage2 = vk.CmdResolveImage2KHR;
+#endif
+#if VK_EXT_extended_dynamic_state
+		vk.CmdSetCullMode = vk.CmdSetCullModeEXT;
+		vk.CmdSetFrontFace = vk.CmdSetFrontFaceEXT;
+		vk.CmdSetPrimitiveTopology = vk.CmdSetPrimitiveTopologyEXT;
+		vk.CmdSetViewportWithCount = vk.CmdSetViewportWithCountEXT;
+		vk.CmdSetScissorWithCount = vk.CmdSetScissorWithCountEXT;
+		vk.CmdBindVertexBuffers2 = vk.CmdBindVertexBuffers2EXT;
+		vk.CmdSetDepthTestEnable = vk.CmdSetDepthTestEnableEXT;
+		vk.CmdSetDepthWriteEnable = vk.CmdSetDepthWriteEnableEXT;
+		vk.CmdSetDepthCompareOp = vk.CmdSetDepthCompareOpEXT;
+		vk.CmdSetDepthBoundsTestEnable = vk.CmdSetDepthBoundsTestEnableEXT;
+		vk.CmdSetStencilTestEnable = vk.CmdSetStencilTestEnableEXT;
+		vk.CmdSetStencilOp = vk.CmdSetStencilOpEXT;
+#endif
+	}
+
+	if (api_version < VK_API_VERSION_1_4)
+	{
+		vk.VERSION_1_4 = 0;
 
 #if VK_KHR_push_descriptor
-		device.dispatch_table.CmdPushDescriptorSet = device.dispatch_table.CmdPushDescriptorSetKHR;
-		device.dispatch_table.CmdPushDescriptorSetWithTemplate = device.dispatch_table.CmdPushDescriptorSetWithTemplateKHR;
-#endif
-#if VK_EXT_host_image_copy
-		device.dispatch_table.CopyImageToImage = device.dispatch_table.CopyImageToImageEXT;
-		device.dispatch_table.CopyImageToMemory = device.dispatch_table.CopyImageToMemoryEXT;
-		device.dispatch_table.CopyMemoryToImage = device.dispatch_table.CopyMemoryToImageEXT;
-		device.dispatch_table.TransitionImageLayout = device.dispatch_table.TransitionImageLayoutEXT;
+		vk.CmdPushDescriptorSet = vk.CmdPushDescriptorSetKHR;
+		vk.CmdPushDescriptorSetWithTemplate = vk.CmdPushDescriptorSetWithTemplateKHR;
 #endif
 		device.dispatch_table.CmdBindDescriptorSets2 = reinterpret_cast<PFN_vkCmdBindDescriptorSets2>(get_device_proc_addr(*pDevice, "vkCmdBindDescriptorSets2KHR"));
 		device.dispatch_table.CmdPushDescriptorSet2 = reinterpret_cast<PFN_vkCmdPushDescriptorSet2>(get_device_proc_addr(*pDevice, "vkCmdPushDescriptorSet2KHR"));
@@ -1001,11 +1005,11 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 		device.handle,
 		physicalDevice,
 		instance.handle,
-		instance.api_version,
 		device.dispatch_table,
-		enabled_features);
+		enabled_features,
+		api_version);
 
-	if (!g_vulkan_devices.emplace(dispatch_key_from_handle(device.handle), device_impl))
+	if (!g_vulkan_devices.insert_or_assign(dispatch_key_from_handle(device.handle), device_impl))
 	{
 		reshade::log::message(reshade::log::level::warning, "Failed to register Vulkan device %p.", device.handle);
 	}
@@ -1031,7 +1035,7 @@ VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevi
 			VkQueue queue = VK_NULL_HANDLE;
 			// According to the spec, 'vkGetDeviceQueue' must only be used to get queues where 'VkDeviceQueueCreateInfo::flags' is set to zero, so use 'vkGetDeviceQueue2' instead
 			device.dispatch_table.GetDeviceQueue2(device.handle, &queue_info, &queue);
-			assert(VK_NULL_HANDLE != queue);
+			assert(queue != VK_NULL_HANDLE);
 
 			// Subsequent layers (like the validation layer or the Steam overlay) expect the loader to have set the dispatch pointer, but this does not happen when calling down the layer chain from here, so fix it
 			// This applies to 'vkGetDeviceQueue', 'vkGetDeviceQueue2' and 'vkAllocateCommandBuffers' (functions that return dispatchable objects)
@@ -1133,12 +1137,31 @@ VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkS
 			reshade::invoke_addon_event<reshade::addon_event::execute_command_list>(queue_impl, cmd_impl);
 		}
 
-		queue_impl->flush_immediate_command_list(const_cast<VkSubmitInfo *>(&submit_info));
+		queue_impl->flush_immediate_command_list();
 	}
 #endif
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(QueueSubmit, device_impl);
-	return trampoline(queue, submitCount, pSubmits, fence);
+	const VkResult result = trampoline(queue, submitCount, pSubmits, fence);
+
+#if RESHADE_ADDON
+	if (result >= VK_SUCCESS && reshade::has_addon_event<reshade::addon_event::finish_execute_command_list>())
+	{
+		for (uint32_t i = 0; i < submitCount; ++i)
+		{
+			const VkSubmitInfo &submit_info = pSubmits[i];
+
+			for (uint32_t k = 0; k < submit_info.commandBufferCount; ++k)
+			{
+				reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(submit_info.pCommandBuffers[k]);
+
+				reshade::invoke_addon_event<reshade::addon_event::finish_execute_command_list>(queue_impl, cmd_impl);
+			}
+		}
+	}
+#endif
+
+	return result;
 }
 VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
 {
@@ -1169,7 +1192,26 @@ VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const Vk
 #endif
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(QueueSubmit2, device_impl);
-	return trampoline(queue, submitCount, pSubmits, fence);
+	const VkResult result = trampoline(queue, submitCount, pSubmits, fence);
+
+#if RESHADE_ADDON
+	if (result >= VK_SUCCESS && reshade::has_addon_event<reshade::addon_event::finish_execute_command_list>())
+	{
+		for (uint32_t i = 0; i < submitCount; ++i)
+		{
+			const VkSubmitInfo2 &submit_info = pSubmits[i];
+
+			for (uint32_t k = 0; k < submit_info.commandBufferInfoCount; ++k)
+			{
+				reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(submit_info.pCommandBufferInfos[k].commandBuffer);
+
+				reshade::invoke_addon_event<reshade::addon_event::finish_execute_command_list>(queue_impl, cmd_impl);
+			}
+		}
+	}
+#endif
+
+	return result;
 }
 
 static std::shared_mutex s_mapped_memory_mutex;
@@ -1437,22 +1479,19 @@ VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool queryPool
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(GetQueryPoolResults, device_impl);
 
 #if RESHADE_ADDON >= 2
-	if (reshade::has_addon_event<reshade::addon_event::get_query_heap_results>())
-	{
-		const auto pool_data = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_QUERY_POOL>(queryPool);
+	const auto pool_data = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_QUERY_POOL>(queryPool);
 
-		assert(stride <= std::numeric_limits<uint32_t>::max());
+	assert(stride <= std::numeric_limits<uint32_t>::max());
 
-		if (reshade::invoke_addon_event<reshade::addon_event::get_query_heap_results>(
-				device_impl,
-				reshade::api::query_heap { (uint64_t)queryPool },
-				reshade::vulkan::convert_query_type(pool_data->type),
-				firstQuery,
-				queryCount,
-				pData,
-				static_cast<uint32_t>(stride)))
-			return VK_SUCCESS;
-	}
+	if (reshade::invoke_addon_event<reshade::addon_event::get_query_heap_results>(
+			device_impl,
+			reshade::api::query_heap { (uint64_t)queryPool },
+			reshade::vulkan::convert_query_type(pool_data->type),
+			firstQuery,
+			queryCount,
+			pData,
+			static_cast<uint32_t>(stride)))
+		return VK_SUCCESS;
 #endif
 
 	return trampoline(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
@@ -1673,10 +1712,13 @@ VkResult VKAPI_CALL vkCreateImageView(VkDevice device, const VkImageViewCreateIn
 	const auto resource_data = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_IMAGE>(create_info.image);
 	// Update subresource range to the actual dimensions of the image
 	if (create_info.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS)
-		data.create_info.subresourceRange.levelCount = resource_data->create_info.mipLevels;
+		data.create_info.subresourceRange.levelCount = resource_data->create_info.mipLevels - create_info.subresourceRange.baseMipLevel;
 	if (create_info.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS)
-		data.create_info.subresourceRange.layerCount = resource_data->create_info.arrayLayers;
-	data.image_extent = resource_data->create_info.extent;
+		// Layers of 2D views of a 3D image refer to depth slices, rather than array layers
+		data.create_info.subresourceRange.layerCount = (resource_data->create_info.imageType == VK_IMAGE_TYPE_3D && create_info.viewType != VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, resource_data->create_info.extent.depth >> create_info.subresourceRange.baseMipLevel) : resource_data->create_info.arrayLayers) - create_info.subresourceRange.baseArrayLayer;
+	data.image_extent.width  = std::max(1u, resource_data->create_info.extent.width  >> create_info.subresourceRange.baseMipLevel);
+	data.image_extent.height = std::max(1u, resource_data->create_info.extent.height >> create_info.subresourceRange.baseMipLevel);
+	data.image_extent.depth  = std::max(1u, resource_data->create_info.extent.depth  >> create_info.subresourceRange.baseMipLevel);
 
 	reshade::invoke_addon_event<reshade::addon_event::init_resource_view>(
 		device_impl, reshade::api::resource { (uint64_t)create_info.image }, reshade::api::resource_usage::undefined, desc, reshade::api::resource_view { (uint64_t)*pView });
@@ -1719,7 +1761,12 @@ VkResult VKAPI_CALL vkCreateShaderModule(VkDevice device, const VkShaderModuleCr
 
 #if RESHADE_ADDON >= 2
 	reshade::vulkan::object_data<VK_OBJECT_TYPE_SHADER_MODULE> &data = *device_impl->register_object<VK_OBJECT_TYPE_SHADER_MODULE>(*pShaderModule);
-	data.spirv.assign(reinterpret_cast<const uint8_t *>(pCreateInfo->pCode), reinterpret_cast<const uint8_t *>(pCreateInfo->pCode) + pCreateInfo->codeSize);
+	// Only save copy of SPIR-V data when it may potentially be consumed in 'vkCreateGraphicsPipelines'/'vkCreateComputePipelines'/'vkCreateRayTracingPipelinesKHR' below
+	if (reshade::has_addon_event<reshade::addon_event::create_pipeline>() ||
+		reshade::has_addon_event<reshade::addon_event::init_pipeline>())
+	{
+		data.spirv.assign(reinterpret_cast<const uint8_t *>(pCreateInfo->pCode), reinterpret_cast<const uint8_t *>(pCreateInfo->pCode) + pCreateInfo->codeSize);
+	}
 #endif
 
 	return result;
@@ -1771,22 +1818,33 @@ VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache p
 	// Disable custom allocator when pipeline may be overridden, so corresponding 'vkDestroyPipeline' is not called with mismatching callbacks
 	if (reshade::has_addon_event<reshade::addon_event::create_pipeline>())
 		pAllocator = nullptr;
+	else if (!reshade::has_addon_event<reshade::addon_event::init_pipeline>())
+		return trampoline(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 
-	VkResult result = VK_SUCCESS;
+	VkResult combined_result = VK_SUCCESS;
 	for (uint32_t i = 0; i < createInfoCount; ++i)
 	{
-		const VkGraphicsPipelineCreateInfo &create_info = pCreateInfos[i];
+		VkGraphicsPipelineCreateInfo create_info = pCreateInfos[i];
 
-		reshade::api::pipeline_flags flags;
+		VkPipelineCreateFlags2 create_flags;
 		if (const auto flags_info = find_in_structure_chain<VkPipelineCreateFlags2CreateInfo>(
 				create_info.pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO))
 		{
-			flags = reshade::vulkan::convert_pipeline_flags(flags_info->flags);
+			create_flags = flags_info->flags;
 		}
 		else
 		{
-			flags = reshade::vulkan::convert_pipeline_flags(create_info.flags);
+			create_flags = create_info.flags;
 		}
+
+		// Pipelines are created one by one, so a derivative pipeline cannot reference its base pipeline by index into the batch
+		if ((create_flags & VK_PIPELINE_CREATE_2_DERIVATIVE_BIT) != 0 && create_info.basePipelineIndex >= 0)
+		{
+			create_info.basePipelineHandle = pPipelines[create_info.basePipelineIndex];
+			create_info.basePipelineIndex = -1;
+		}
+
+		reshade::api::pipeline_flags flags = reshade::vulkan::convert_pipeline_flags(create_flags);
 
 		reshade::api::shader_desc pixel_desc = {};
 		reshade::api::shader_desc vertex_desc = {};
@@ -1995,6 +2053,7 @@ VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache p
 			subobjects.push_back({ reshade::api::pipeline_subobject_type::sample_count, 1, &sample_count });
 		}
 
+		VkResult result;
 		if (reshade::invoke_addon_event<reshade::addon_event::create_pipeline>(device_impl, reshade::api::pipeline_layout { (uint64_t)create_info.layout }, static_cast<uint32_t>(subobjects.size()), subobjects.data()))
 		{
 			static_assert(sizeof(*pPipelines) == sizeof(reshade::api::pipeline));
@@ -2007,7 +2066,7 @@ VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache p
 			result = trampoline(device, pipelineCache, 1, &create_info, pAllocator, &pPipelines[i]);
 		}
 
-		if (result >= VK_SUCCESS)
+		if (result == VK_SUCCESS)
 		{
 			reshade::invoke_addon_event<reshade::addon_event::init_pipeline>(
 				device_impl, reshade::api::pipeline_layout { (uint64_t)create_info.layout }, static_cast<uint32_t>(subobjects.size()), subobjects.data(), reshade::api::pipeline { (uint64_t)pPipelines[i] });
@@ -2016,19 +2075,25 @@ VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache p
 		}
 		else
 		{
-#if RESHADE_VERBOSE_LOG
-			reshade::log::message(reshade::log::level::warning, "vkCreateGraphicsPipelines failed with error code %d.", static_cast<int>(result));
-#endif
+			// Remaining pipelines are still created, unless early return was requested (errors take precedence over 'VK_PIPELINE_COMPILE_REQUIRED')
+			if ((result < VK_SUCCESS && combined_result > VK_SUCCESS) || combined_result == VK_SUCCESS)
+				combined_result = result;
 
-			for (uint32_t k = 0; k < i; ++k)
-				vkDestroyPipeline(device, pPipelines[k], pAllocator);
-			for (uint32_t k = 0; k < createInfoCount; ++k)
-				pPipelines[k] = VK_NULL_HANDLE;
-			break;
+			if ((create_flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) != 0)
+			{
+				for (uint32_t k = i + 1; k < createInfoCount; ++k)
+					pPipelines[k] = VK_NULL_HANDLE;
+				break;
+			}
 		}
 	}
 
-	return result;
+#if RESHADE_VERBOSE_LOG
+	if (combined_result < VK_SUCCESS)
+		reshade::log::message(reshade::log::level::warning, "vkCreateGraphicsPipelines failed with error code %d.", static_cast<int>(combined_result));
+#endif
+
+	return combined_result;
 #else
 	return trampoline(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 #endif
@@ -2042,22 +2107,33 @@ VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipelineCache pi
 	// Disable custom allocator when pipeline may be overridden, so corresponding 'vkDestroyPipeline' is not called with mismatching callbacks
 	if (reshade::has_addon_event<reshade::addon_event::create_pipeline>())
 		pAllocator = nullptr;
+	else if (!reshade::has_addon_event<reshade::addon_event::init_pipeline>())
+		return trampoline(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 
-	VkResult result = VK_SUCCESS;
+	VkResult combined_result = VK_SUCCESS;
 	for (uint32_t i = 0; i < createInfoCount; ++i)
 	{
-		const VkComputePipelineCreateInfo &create_info = pCreateInfos[i];
+		VkComputePipelineCreateInfo create_info = pCreateInfos[i];
 
-		reshade::api::pipeline_flags flags;
+		VkPipelineCreateFlags2 create_flags;
 		if (const auto flags_info = find_in_structure_chain<VkPipelineCreateFlags2CreateInfo>(
 				create_info.pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO))
 		{
-			flags = reshade::vulkan::convert_pipeline_flags(flags_info->flags);
+			create_flags = flags_info->flags;
 		}
 		else
 		{
-			flags = reshade::vulkan::convert_pipeline_flags(create_info.flags);
+			create_flags = create_info.flags;
 		}
+
+		// Pipelines are created one by one, so a derivative pipeline cannot reference its base pipeline by index into the batch
+		if ((create_flags & VK_PIPELINE_CREATE_2_DERIVATIVE_BIT) != 0 && create_info.basePipelineIndex >= 0)
+		{
+			create_info.basePipelineHandle = pPipelines[create_info.basePipelineIndex];
+			create_info.basePipelineIndex = -1;
+		}
+
+		reshade::api::pipeline_flags flags = reshade::vulkan::convert_pipeline_flags(create_flags);
 
 		assert(create_info.stage.stage == VK_SHADER_STAGE_COMPUTE_BIT);
 
@@ -2083,6 +2159,7 @@ VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipelineCache pi
 			{ reshade::api::pipeline_subobject_type::flags, 1, &flags }
 		};
 
+		VkResult result;
 		if (reshade::invoke_addon_event<reshade::addon_event::create_pipeline>(device_impl, reshade::api::pipeline_layout { (uint64_t)create_info.layout }, static_cast<uint32_t>(std::size(subobjects)), subobjects))
 		{
 			result = device_impl->create_pipeline(
@@ -2093,26 +2170,32 @@ VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipelineCache pi
 			result = trampoline(device, pipelineCache, 1, &create_info, pAllocator, &pPipelines[i]);
 		}
 
-		if (result >= VK_SUCCESS)
+		if (result == VK_SUCCESS)
 		{
 			reshade::invoke_addon_event<reshade::addon_event::init_pipeline>(
 				device_impl, reshade::api::pipeline_layout { (uint64_t)create_info.layout }, static_cast<uint32_t>(std::size(subobjects)), subobjects, reshade::api::pipeline { (uint64_t)pPipelines[i] });
 		}
 		else
 		{
-#if RESHADE_VERBOSE_LOG
-			reshade::log::message(reshade::log::level::warning, "vkCreateComputePipelines failed with error code %d.", static_cast<int>(result));
-#endif
+			// Remaining pipelines are still created, unless early return was requested (errors take precedence over 'VK_PIPELINE_COMPILE_REQUIRED')
+			if ((result < VK_SUCCESS && combined_result > VK_SUCCESS) || combined_result == VK_SUCCESS)
+				combined_result = result;
 
-			for (uint32_t k = 0; k < i; ++k)
-				vkDestroyPipeline(device, pPipelines[k], pAllocator);
-			for (uint32_t k = 0; k < createInfoCount; ++k)
-				pPipelines[k] = VK_NULL_HANDLE;
-			break;
+			if ((create_flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) != 0)
+			{
+				for (uint32_t k = i + 1; k < createInfoCount; ++k)
+					pPipelines[k] = VK_NULL_HANDLE;
+				break;
+			}
 		}
 	}
 
-	return result;
+#if RESHADE_VERBOSE_LOG
+	if (combined_result < VK_SUCCESS)
+		reshade::log::message(reshade::log::level::warning, "vkCreateComputePipelines failed with error code %d.", static_cast<int>(combined_result));
+#endif
+
+	return combined_result;
 #else
 	return trampoline(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 #endif
@@ -2127,22 +2210,33 @@ VkResult VKAPI_CALL vkCreateRayTracingPipelinesKHR(VkDevice device, VkDeferredOp
 	// Disable custom allocator when pipeline may be overridden, so corresponding 'vkDestroyPipeline' is not called with mismatching callbacks
 	if (reshade::has_addon_event<reshade::addon_event::create_pipeline>())
 		pAllocator = nullptr;
+	else if (!reshade::has_addon_event<reshade::addon_event::init_pipeline>())
+		return trampoline(device, deferredOperation, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 
-	VkResult result = VK_SUCCESS;
+	VkResult combined_result = VK_SUCCESS;
 	for (uint32_t i = 0; i < createInfoCount; ++i)
 	{
-		const VkRayTracingPipelineCreateInfoKHR &create_info = pCreateInfos[i];
+		VkRayTracingPipelineCreateInfoKHR create_info = pCreateInfos[i];
 
-		reshade::api::pipeline_flags flags;
+		VkPipelineCreateFlags2 create_flags;
 		if (const auto flags_info = find_in_structure_chain<VkPipelineCreateFlags2CreateInfo>(
 				create_info.pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO))
 		{
-			flags = reshade::vulkan::convert_pipeline_flags(flags_info->flags);
+			create_flags = flags_info->flags;
 		}
 		else
 		{
-			flags = reshade::vulkan::convert_pipeline_flags(create_info.flags);
+			create_flags = create_info.flags;
 		}
+
+		// Pipelines are created one by one, so a derivative pipeline cannot reference its base pipeline by index into the batch
+		if ((create_flags & VK_PIPELINE_CREATE_2_DERIVATIVE_BIT) != 0 && create_info.basePipelineIndex >= 0)
+		{
+			create_info.basePipelineHandle = pPipelines[create_info.basePipelineIndex];
+			create_info.basePipelineIndex = -1;
+		}
+
+		reshade::api::pipeline_flags flags = reshade::vulkan::convert_pipeline_flags(create_flags);
 
 		std::vector<reshade::api::shader_desc> raygen_desc;
 		std::vector<reshade::api::shader_desc> any_hit_desc;
@@ -2255,9 +2349,10 @@ VkResult VKAPI_CALL vkCreateRayTracingPipelinesKHR(VkDevice device, VkDeferredOp
 			{ reshade::api::pipeline_subobject_type::any_hit_shader, static_cast<uint32_t>(any_hit_desc.size()), any_hit_desc.data() },
 			{ reshade::api::pipeline_subobject_type::closest_hit_shader, static_cast<uint32_t>(closest_hit_desc.size()), closest_hit_desc.data() },
 			{ reshade::api::pipeline_subobject_type::miss_shader, static_cast<uint32_t>(miss_desc.size()), miss_desc.data() },
+			{ reshade::api::pipeline_subobject_type::intersection_shader, static_cast<uint32_t>(intersection_desc.size()), intersection_desc.data() },
 			{ reshade::api::pipeline_subobject_type::callable_shader, static_cast<uint32_t>(callable_desc.size()), callable_desc.data() },
 			{ reshade::api::pipeline_subobject_type::shader_groups, static_cast<uint32_t>(shader_groups.size()), shader_groups.data() },
-			{ reshade::api::pipeline_subobject_type::max_recursion_depth, create_info.groupCount, const_cast<uint32_t *>(&create_info.maxPipelineRayRecursionDepth) },
+			{ reshade::api::pipeline_subobject_type::max_recursion_depth, 1, const_cast<uint32_t *>(&create_info.maxPipelineRayRecursionDepth) },
 			{ reshade::api::pipeline_subobject_type::flags, 1, &flags },
 			{ reshade::api::pipeline_subobject_type::dynamic_pipeline_states, static_cast<uint32_t>(dynamic_states.size()), dynamic_states.data() },
 		};
@@ -2273,40 +2368,49 @@ VkResult VKAPI_CALL vkCreateRayTracingPipelinesKHR(VkDevice device, VkDeferredOp
 			subobjects.push_back({ reshade::api::pipeline_subobject_type::max_attribute_size, 1, const_cast<uint32_t *>(&create_info.pLibraryInterface->maxPipelineRayHitAttributeSize) });
 		}
 
+		VkResult result;
 		if (reshade::invoke_addon_event<reshade::addon_event::create_pipeline>(device_impl, reshade::api::pipeline_layout { (uint64_t)create_info.layout }, static_cast<uint32_t>(subobjects.size()), subobjects.data()))
 		{
 			static_assert(sizeof(*pPipelines) == sizeof(reshade::api::pipeline));
-
-			assert(deferredOperation == VK_NULL_HANDLE);
 
 			result = device_impl->create_pipeline(
 				reshade::api::pipeline_layout { (uint64_t)create_info.layout }, static_cast<uint32_t>(subobjects.size()), subobjects.data(), reinterpret_cast<reshade::api::pipeline *>(&pPipelines[i]), &create_info) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
 		}
 		else
 		{
-			result = trampoline(device, deferredOperation, pipelineCache, 1, &create_info, pAllocator, &pPipelines[i]);
+			// Create pipeline synchronously even if a deferred operation was requested, since events need the finished pipeline
+			result = trampoline(device, VK_NULL_HANDLE, pipelineCache, 1, &create_info, pAllocator, &pPipelines[i]);
 		}
 
-		if (result >= VK_SUCCESS)
+		if (result == VK_SUCCESS)
 		{
 			reshade::invoke_addon_event<reshade::addon_event::init_pipeline>(
 				device_impl, reshade::api::pipeline_layout { (uint64_t)create_info.layout }, static_cast<uint32_t>(subobjects.size()), subobjects.data(), reshade::api::pipeline {(uint64_t)pPipelines[i]});
 		}
 		else
 		{
-#if RESHADE_VERBOSE_LOG
-			reshade::log::message(reshade::log::level::warning, "vkCreateRayTracingPipelinesKHR failed with error code %d.", static_cast<int>(result));
-#endif
+			// Remaining pipelines are still created, unless early return was requested (errors take precedence over 'VK_PIPELINE_COMPILE_REQUIRED' or 'VK_OPERATION_NOT_DEFERRED_KHR')
+			if ((result < VK_SUCCESS && combined_result > VK_SUCCESS) || combined_result == VK_SUCCESS)
+				combined_result = result;
 
-			for (uint32_t k = 0; k < i; ++k)
-				vkDestroyPipeline(device, pPipelines[k], pAllocator);
-			for (uint32_t k = 0; k < createInfoCount; ++k)
-				pPipelines[k] = VK_NULL_HANDLE;
-			break;
+			if ((create_flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) != 0)
+			{
+				for (uint32_t k = i + 1; k < createInfoCount; ++k)
+					pPipelines[k] = VK_NULL_HANDLE;
+				break;
+			}
 		}
 	}
 
-	return result;
+	if (deferredOperation != VK_NULL_HANDLE && combined_result == VK_SUCCESS)
+		combined_result = VK_OPERATION_NOT_DEFERRED_KHR;
+
+#if RESHADE_VERBOSE_LOG
+	if (combined_result < VK_SUCCESS)
+		reshade::log::message(reshade::log::level::warning, "vkCreateRayTracingPipelinesKHR failed with error code %d.", static_cast<int>(combined_result));
+#endif
+
+	return combined_result;
 #else
 	return trampoline(device, deferredOperation, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 #endif
@@ -2597,8 +2701,10 @@ VkResult VKAPI_CALL vkCreateDescriptorSetLayout(VkDevice device, const VkDescrip
 			data.num_descriptors += binding.descriptorCount;
 		}
 
-		for (size_t i = 1; i < data.binding_to_offset.size(); ++i)
-			data.binding_to_offset[i] += data.binding_to_offset[i - 1];
+		// Convert descriptor counts to the offset of the first descriptor in each binding
+		uint32_t offset = 0;
+		for (uint32_t &binding_offset : data.binding_to_offset)
+			offset += std::exchange(binding_offset, offset);
 
 		if (!has_static_samplers_or_flags)
 		{
@@ -2681,6 +2787,10 @@ VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice device, VkDescriptorPool desc
 
 	pool_data->next_set = 0;
 	pool_data->next_offset = 0;
+
+	// Resetting the pool implicitly frees all descriptor sets allocated from it, so mark all slots as free again
+	for (reshade::vulkan::object_data<VK_OBJECT_TYPE_DESCRIPTOR_SET> &set_data : pool_data->sets)
+		set_data.layout = VK_NULL_HANDLE;
 #endif
 
 	return trampoline(device, descriptorPool, flags);
@@ -2708,25 +2818,36 @@ VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice device, const VkDescriptor
 	{
 		const auto layout_data = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT>(pAllocateInfo->pSetLayouts[i]);
 
-		reshade::vulkan::object_data<VK_OBJECT_TYPE_DESCRIPTOR_SET> *data = &pool_data->sets[pool_data->next_set++];
-		data->pool = pAllocateInfo->descriptorPool;
-		data->layout = pAllocateInfo->pSetLayouts[i];
+		// Find a slot that is not in use by a descriptor set that is still alive, starting at the next slot in order (falls back to that next slot if all are in use, which should not happen, since the pool cannot hold more than 'max_sets' sets)
+		for (uint32_t k = 0; k < pool_data->max_sets; ++k)
+		{
+			const uint32_t slot = (pool_data->next_set + k) % pool_data->max_sets;
+			if (pool_data->sets[slot].layout == VK_NULL_HANDLE)
+			{
+				pool_data->next_set = slot;
+				break;
+			}
+		}
 
-		data->offset = pool_data->next_offset;
+		reshade::vulkan::object_data<VK_OBJECT_TYPE_DESCRIPTOR_SET> *set_data = &pool_data->sets[pool_data->next_set++];
+		set_data->pool = pAllocateInfo->descriptorPool;
+		set_data->layout = pAllocateInfo->pSetLayouts[i];
+
+		set_data->offset = pool_data->next_offset;
 		pool_data->next_offset += layout_data->num_descriptors;
 
 		if (pool_data->next_set >= pool_data->max_sets)
 		{
 			pool_data->next_set = 0;
 		}
-		if (pool_data->next_offset >= pool_data->max_descriptors)
+		if (pool_data->next_offset > pool_data->max_descriptors)
 		{
 			// Out of pool memory, simply wrap around
-			data->offset = 0;
+			set_data->offset = 0;
 			pool_data->next_offset = layout_data->num_descriptors;
 		}
 
-		device_impl->register_object<VK_OBJECT_TYPE_DESCRIPTOR_SET>(pDescriptorSets[i], data);
+		device_impl->register_object<VK_OBJECT_TYPE_DESCRIPTOR_SET>(pDescriptorSets[i], set_data);
 	}
 #endif
 
@@ -2744,6 +2865,10 @@ VkResult VKAPI_CALL vkFreeDescriptorSets(VkDevice device, VkDescriptorPool descr
 	{
 		if (pDescriptorSets[i] == VK_NULL_HANDLE)
 			continue;
+
+		// Mark the slot in the pool as free again, so that it can be reused by the next allocation (see 'vkAllocateDescriptorSets')
+		if (const auto set_data = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_DESCRIPTOR_SET, true>(pDescriptorSets[i]))
+			set_data->layout = VK_NULL_HANDLE;
 
 		device_impl->unregister_object<VK_OBJECT_TYPE_DESCRIPTOR_SET, false>(pDescriptorSets[i]);
 	}
@@ -2906,7 +3031,7 @@ void     VKAPI_CALL vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescrip
 		uint32_t max_descriptors = 0;
 		for (const VkDescriptorUpdateTemplateEntry &entry : template_data->entries)
 			max_descriptors += entry.descriptorCount;
-		temp_mem<uint64_t> descriptors(max_descriptors * 2);
+		temp_mem<uint64_t> descriptors(max_descriptors * 3);
 
 		for (uint32_t i = 0, j = 0; i < static_cast<uint32_t>(template_data->entries.size()); ++i)
 		{
@@ -2920,38 +3045,51 @@ void     VKAPI_CALL vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescrip
 			update.type = reshade::vulkan::convert_descriptor_type(entry.descriptorType);
 			update.descriptors = descriptors.p + j;
 
-			const void *const base = static_cast<const uint8_t *>(pData) + entry.offset;
+			const uint8_t *const base = static_cast<const uint8_t *>(pData) + entry.offset;
 
 			switch (entry.descriptorType)
 			{
 			case VK_DESCRIPTOR_TYPE_SAMPLER:
-				for (uint32_t k = 0; k < entry.descriptorCount; ++k, ++j)
-					descriptors[j] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].sampler;
+				for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+					descriptors[j + k] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->sampler;
 				break;
 			case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-				for (uint32_t k = 0; k < entry.descriptorCount; ++k, j += 2)
-					descriptors[j + 0] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].sampler,
-					descriptors[j + 1] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].imageView;
+				for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+					descriptors[j + k * 2 + 0] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->sampler,
+					descriptors[j + k * 2 + 1] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->imageView;
 				break;
 			case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
 			case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-				for (uint32_t k = 0; k < entry.descriptorCount; ++k, ++j)
-					descriptors[j] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].imageView;
+				for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+					descriptors[j + k] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->imageView;
 				break;
 			case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
 			case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-				for (uint32_t k = 0; k < entry.descriptorCount; ++k, ++j)
-					descriptors[j] = (uint64_t)static_cast<const VkBufferView *>(base)[k];
+				for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+					descriptors[j + k] = (uint64_t)*reinterpret_cast<const VkBufferView *>(base + static_cast<size_t>(k) * entry.stride);
 				break;
 			case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
 			case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
 			case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
 			case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-				update.descriptors = static_cast<const VkDescriptorBufferInfo *>(base);
+				// Can reference application data directly if it is tightly packed
+				if (entry.stride == sizeof(VkDescriptorBufferInfo) || entry.descriptorCount <= 1)
+				{
+					update.descriptors = base;
+					break;
+				}
+				for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+					std::memcpy(descriptors.p + j + k * 3, base + static_cast<size_t>(k) * entry.stride, sizeof(VkDescriptorBufferInfo));
 				break;
 #if VK_KHR_acceleration_structure
 			case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
-				update.descriptors = static_cast<const VkAccelerationStructureKHR *>(base);
+				if (entry.stride == sizeof(VkAccelerationStructureKHR) || entry.descriptorCount <= 1)
+				{
+					update.descriptors = base;
+					break;
+				}
+				for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+					descriptors[j + k] = (uint64_t)*reinterpret_cast<const VkAccelerationStructureKHR *>(base + static_cast<size_t>(k) * entry.stride);
 				break;
 #endif
 			default:
@@ -2959,6 +3097,8 @@ void     VKAPI_CALL vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescrip
 				update.descriptors = nullptr;
 				break;
 			}
+
+			j += entry.descriptorCount * 3;
 		}
 
 		if (reshade::invoke_addon_event<reshade::addon_event::update_descriptor_tables>(device_impl, static_cast<uint32_t>(template_data->entries.size()), updates.p))
@@ -3211,6 +3351,10 @@ VkResult VKAPI_CALL vkCreateAccelerationStructureKHR(VkDevice device, const VkAc
 	}
 
 #if RESHADE_ADDON
+	reshade::vulkan::object_data<VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR> &data = *device_impl->register_object<VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR>(*pAccelerationStructure);
+	data.create_info = create_info;
+	data.create_info.pNext = nullptr; // Clear out structure chain pointer, since it becomes invalid once leaving the current scope
+
 	reshade::invoke_addon_event<reshade::addon_event::init_resource_view>(
 		device_impl, reshade::api::resource { (uint64_t)create_info.buffer }, reshade::api::resource_usage::acceleration_structure, desc, reshade::api::resource_view { (uint64_t)*pAccelerationStructure });
 #endif
@@ -3227,6 +3371,8 @@ void     VKAPI_CALL vkDestroyAccelerationStructureKHR(VkDevice device, VkAcceler
 
 #if RESHADE_ADDON
 	reshade::invoke_addon_event<reshade::addon_event::destroy_resource_view>(device_impl, reshade::api::resource_view { (uint64_t)accelerationStructure });
+
+	device_impl->unregister_object<VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR>(accelerationStructure);
 #endif
 
 	trampoline(device, accelerationStructure, pAllocator);

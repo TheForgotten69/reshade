@@ -9,17 +9,24 @@
 #include <ctime>
 #include <filesystem>
 
+#ifndef _WIN32
+#include <cstdio>
+#include <ctime>
+#include <string>
+
+#define SH_DENYNO 0
+#define SH_DENYWR 0
+
+inline FILE *_wfsopen(const char *path, const wchar_t *mode, int)
+{
+	return fopen(path, std::string(mode, mode + std::char_traits<wchar_t>::length(mode)).c_str());
+}
+
+#define localtime_s(tm, time) localtime_r(time, tm)
+#endif
+
 namespace reshade::utils
 {
-	enum class file_share_mode
-	{
-		read_write,
-		read_only,
-	};
-
-	FILE *open_file(const std::filesystem::path &path, const char *mode, file_share_mode sharing = file_share_mode::read_write);
-	void local_time(const std::time_t &time, std::tm &result);
-
 	/// <summary>
 	/// Opens a file explorer window with the specified file selected.
 	/// </summary>
@@ -35,7 +42,15 @@ namespace reshade::utils
 	/// </summary>
 	void play_sound_async(const std::filesystem::path &audio_file);
 
-#if defined(__linux__)
+#ifdef __linux__
+	/// <summary>
+	/// Gets the path to the font file that matches the specified font family best.
+	/// </summary>
 	std::filesystem::path find_system_font(const char *family);
 #endif
+
+	/// <summary>
+	/// Checks whether the current keyboard layout is German.
+	/// </summary>
+	bool is_keyboard_layout_german();
 }

@@ -10,9 +10,11 @@ namespace ReShade.Setup.Pages
 	public enum InstallOperation
 	{
 		Install,
+		InstallLayer,
 		Update,
 		UpdateWithEffects,
 		Uninstall,
+		UninstallLayer,
 		Finished
 	}
 
@@ -41,12 +43,6 @@ namespace ReShade.Setup.Pages
 				}
 
 				return InstallOperation.Install;
-			}
-			set
-			{
-				UpdateButton.IsChecked = value == InstallOperation.Update;
-				ModifyButton.IsChecked = value == InstallOperation.UpdateWithEffects;
-				UninstallButton.IsChecked = value == InstallOperation.Uninstall;
 			}
 		}
 	}

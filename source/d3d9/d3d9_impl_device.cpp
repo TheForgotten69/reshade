@@ -360,8 +360,11 @@ bool reshade::d3d9::device_impl::create_resource(const api::resource_desc &desc,
 
 					if (initial_data != nullptr)
 					{
+						levels = IDirect3DCubeTexture9_GetLevelCount(reinterpret_cast<IDirect3DCubeTexture9 *>(out_resource->handle));
+
+						// Only the first level of each face is uploaded if the number of levels was chosen automatically
 						for (uint32_t subresource = 0; subresource < static_cast<uint32_t>(desc.texture.depth_or_layers) * (desc.texture.levels == 0 ? 1u : static_cast<uint32_t>(desc.texture.levels)); ++subresource)
-							update_texture_region(initial_data[subresource], *out_resource, subresource, nullptr);
+							update_texture_region(initial_data[subresource], *out_resource, desc.texture.levels == 0 ? subresource * levels : subresource, nullptr);
 					}
 					return true;
 				}
@@ -888,13 +891,26 @@ bool reshade::d3d9::device_impl::map_buffer_region(api::resource resource, uint6
 
 	const auto object = reinterpret_cast<IDirect3DResource9 *>(resource.handle);
 
+	DWORD lock_flags = convert_access_flags(access);
+	if (access == api::map_access::write_only)
+	{
+		// 'IDirect3DVertexBuffer9::GetDesc' and 'IDirect3DIndexBuffer9::GetDesc' are located at the same virtual function table index too, and 'D3DVERTEXBUFFER_DESC' only extends 'D3DINDEXBUFFER_DESC' with a trailing member
+		D3DVERTEXBUFFER_DESC internal_desc = {};
+		static_cast<IDirect3DVertexBuffer9 *>(object)->GetDesc(&internal_desc);
+
+		// Use no overwrite flag to simulate D3D12 behavior of there only being one allocation that backs a buffer
+		// This is only valid for dynamic buffers in D3D9 (see https://learn.microsoft.com/windows/win32/direct3d9/d3dlock)
+		if ((internal_desc.Usage & D3DUSAGE_DYNAMIC) != 0)
+			lock_flags |= D3DLOCK_NOOVERWRITE;
+	}
+
 	// 'IDirect3DVertexBuffer9_Lock' and 'IDirect3DIndexBuffer9_Lock' are located at the same virtual function table index and have the same interface
 	return SUCCEEDED(IDirect3DVertexBuffer9_Lock(
 		static_cast<IDirect3DVertexBuffer9 *>(object),
 		static_cast<UINT>(offset),
 		size != UINT64_MAX ? static_cast<UINT>(size) : 0,
 		out_data,
-		convert_access_flags(access)));
+		lock_flags));
 }
 void reshade::d3d9::device_impl::unmap_buffer_region(api::resource resource)
 {
@@ -954,8 +970,9 @@ bool reshade::d3d9::device_impl::map_texture_region(api::resource resource, uint
 		break;
 	case D3DRTYPE_VOLUMETEXTURE:
 		{
+			D3DBOX d3d_box;
 			D3DLOCKED_BOX locked_box;
-			if (SUCCEEDED(IDirect3DVolumeTexture9_LockBox(static_cast<IDirect3DVolumeTexture9 *>(object), subresource, &locked_box, reinterpret_cast<const D3DBOX *>(box), convert_access_flags(access))))
+			if (SUCCEEDED(IDirect3DVolumeTexture9_LockBox(static_cast<IDirect3DVolumeTexture9 *>(object), subresource, &locked_box, convert_subresource_box(box, d3d_box), convert_access_flags(access))))
 			{
 				out_data->data = locked_box.pBits;
 				out_data->row_pitch = locked_box.RowPitch;
@@ -1030,6 +1047,9 @@ void reshade::d3d9::device_impl::update_buffer_region(const void *data, api::res
 {
 	if (data == nullptr)
 		return;
+
+	if (UINT64_MAX == size)
+		size = get_resource_desc(dst).buffer.size - dst_offset;
 
 	if (void *mapped_data;
 		map_buffer_region(dst, dst_offset, size, api::map_access::write_only, &mapped_data))
@@ -1128,18 +1148,22 @@ void reshade::d3d9::device_impl::update_texture_region(const api::subresource_da
 		}
 		else
 		{
-			const size_t row_size = std::min(mapped_data.row_pitch, data.row_pitch);
+			size_t row_size = api::format_row_pitch(desc.texture.format, width);
+			row_size = std::min(row_size, static_cast<size_t>(std::min(mapped_data.row_pitch, data.row_pitch)));
+			// Block compressed formats have a row of blocks, rather than a row of pixels
+			const size_t num_rows = api::format_slice_pitch(desc.texture.format, 1, height);
 
 			for (size_t z = 0; z < depth; ++z)
 			{
 				const auto dst_slice = static_cast<uint8_t *>(mapped_data.data) + z * mapped_data.slice_pitch;
 				const auto src_slice = static_cast<const uint8_t *>(data.data) + z * data.slice_pitch;
 
-				for (size_t y = 0; y < height; ++y)
+				for (size_t y = 0; y < num_rows; ++y)
 				{
 					std::memcpy(
 						dst_slice + y * mapped_data.row_pitch,
-						src_slice + y * data.row_pitch, row_size);
+						src_slice + y * data.row_pitch,
+						row_size);
 				}
 			}
 		}
@@ -1236,7 +1260,7 @@ bool reshade::d3d9::device_impl::create_pipeline(api::pipeline_layout, uint32_t 
 	uint32_t sample_mask = UINT32_MAX;
 	uint32_t max_vertices = 3;
 
-	if (subobject_count == 1)
+	if (subobject_count == 1 || (subobject_count == 2 && subobjects[1].type == api::pipeline_subobject_type::dynamic_pipeline_states))
 	{
 		if (subobjects->count != 0)
 		{
@@ -1355,17 +1379,7 @@ bool reshade::d3d9::device_impl::create_pipeline(api::pipeline_layout, uint32_t 
 		}
 	}
 
-	if (FAILED(_orig->BeginStateBlock()))
-		goto exit_failure;
-
-	_orig->SetVertexShader(vertex_shader.get());
-	_orig->SetPixelShader(pixel_shader.get());
-
-	if (input_layout != nullptr)
-	{
-		_orig->SetVertexDeclaration(input_layout.get());
-	}
-	else
+	if (input_layout == nullptr)
 	{
 		// Resize vertex buffer which holds vertex indices when necessary
 		D3DVERTEXBUFFER_DESC default_input_stream_desc;
@@ -1403,7 +1417,21 @@ bool reshade::d3d9::device_impl::create_pipeline(api::pipeline_layout, uint32_t 
 				goto exit_failure;
 			}
 		}
+	}
 
+	// Start recording state block
+	if (FAILED(_orig->BeginStateBlock()))
+		goto exit_failure;
+
+	_orig->SetVertexShader(vertex_shader.get());
+	_orig->SetPixelShader(pixel_shader.get());
+
+	if (input_layout != nullptr)
+	{
+		_orig->SetVertexDeclaration(input_layout.get());
+	}
+	else
+	{
 		// Setup default input (so that vertex shaders can get the vertex IDs)
 		_orig->SetStreamSource(0, _default_input_stream.get(), 0, sizeof(float));
 		_orig->SetVertexDeclaration(_default_input_layout.get());
@@ -1559,6 +1587,7 @@ bool reshade::d3d9::device_impl::create_pipeline_layout(uint32_t param_count, co
 			merged_range.binding = params[i].push_constants.binding;
 			merged_range.dx_register_index = params[i].push_constants.dx_register_index;
 			merged_range.dx_register_space = params[i].push_constants.dx_register_space;
+			merged_range.visibility = params[i].push_constants.visibility;
 			merged_range.type = api::descriptor_type::constant_buffer;
 			if (merged_range.dx_register_space != 0)
 				return false;
@@ -1629,10 +1658,11 @@ void reshade::d3d9::device_impl::free_descriptor_tables(uint32_t count, const ap
 
 void reshade::d3d9::device_impl::get_descriptor_heap_offset(api::descriptor_table table, uint32_t binding, uint32_t array_offset, api::descriptor_heap *heap, uint32_t *offset) const
 {
-	assert(table != 0 && array_offset == 0 && heap != nullptr && offset != nullptr);
+	assert(table != 0 && array_offset == 0 && heap != nullptr);
 
 	*heap = { 0 }; // Not implemented
-	*offset = binding;
+	if (offset != nullptr)
+		*offset = binding;
 }
 
 void reshade::d3d9::device_impl::copy_descriptor_tables(uint32_t count, const api::descriptor_table_copy *copies)
@@ -1790,11 +1820,13 @@ uint64_t reshade::d3d9::device_impl::get_completed_fence_value(api::fence fence)
 
 bool reshade::d3d9::device_impl::wait(api::fence fence, uint64_t value, uint64_t timeout)
 {
-	DWORD timeout_ms = (timeout == UINT64_MAX) ? INFINITE : (timeout / 1000000) & 0xFFFFFFFF;
+	const DWORD timeout_ms = (timeout == UINT64_MAX) ? INFINITE : (timeout / 1000000) & 0xFFFFFFFF;
 
 	const auto impl = reinterpret_cast<fence_impl *>(fence.handle);
 	if (value > impl->current_value)
 		return false;
+
+	const ULONGLONG start_time = GetTickCount64();
 
 	while (true)
 	{
@@ -1804,12 +1836,9 @@ bool reshade::d3d9::device_impl::wait(api::fence fence, uint64_t value, uint64_t
 		if (hr != S_FALSE)
 			break;
 
-		if (timeout_ms != INFINITE)
-		{
-			if (timeout_ms == 0)
-				break;
-			timeout_ms -= 1;
-		}
+		// Measure elapsed time, since 'Sleep' may sleep longer than requested
+		if (timeout_ms != INFINITE && (GetTickCount64() - start_time) >= timeout_ms)
+			break;
 
 		Sleep(1);
 	}
@@ -1821,6 +1850,8 @@ bool reshade::d3d9::device_impl::signal(api::fence fence, uint64_t value)
 	const auto impl = reinterpret_cast<fence_impl *>(fence.handle);
 	if (value < impl->current_value)
 		return false;
+	// Event queries are looked up via the fence value, so this only works if each signal increments the value by one
+	assert(value == impl->current_value + 1);
 	impl->current_value = value;
 
 	return SUCCEEDED(impl->event_queries[value % std::size(impl->event_queries)]->Issue(D3DISSUE_END));

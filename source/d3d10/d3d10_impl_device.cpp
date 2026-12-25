@@ -466,13 +466,16 @@ bool reshade::d3d10::device_impl::map_buffer_region(api::resource resource, uint
 
 	assert(resource != 0);
 
-	D3D10_BUFFER_DESC internal_desc = {};
-	reinterpret_cast<ID3D10Buffer *>(resource.handle)->GetDesc(&internal_desc);
-
 	D3D10_MAP map_type = convert_access_flags(access);
-	if ((internal_desc.BindFlags & (D3D10_BIND_VERTEX_BUFFER | D3D10_BIND_INDEX_BUFFER)) != 0 && (internal_desc.BindFlags & D3D10_BIND_CONSTANT_BUFFER) == 0 && map_type == D3D10_MAP_WRITE)
-		// Use no overwrite flag to simulate D3D12 behavior of there only being one allocation that backs a buffer (instead of the runtime managing multiple ones behind the scenes)
-		map_type = D3D10_MAP_WRITE_NO_OVERWRITE;
+	if (access == api::map_access::write_only)
+	{
+		D3D10_BUFFER_DESC internal_desc = {};
+		reinterpret_cast<ID3D10Buffer *>(resource.handle)->GetDesc(&internal_desc);
+
+		if ((internal_desc.BindFlags & (D3D10_BIND_VERTEX_BUFFER | D3D10_BIND_INDEX_BUFFER)) != 0 && (internal_desc.BindFlags & D3D10_BIND_CONSTANT_BUFFER) == 0)
+			// Use no overwrite flag to simulate D3D12 behavior of there only being one allocation that backs a buffer (instead of the runtime managing multiple ones behind the scenes)
+			map_type = D3D10_MAP_WRITE_NO_OVERWRITE;
+	}
 
 	if (SUCCEEDED(ID3D10Buffer_Map(reinterpret_cast<ID3D10Buffer *>(resource.handle), map_type, 0, out_data)))
 	{
@@ -551,12 +554,10 @@ void reshade::d3d10::device_impl::update_buffer_region(const void *data, api::re
 {
 	assert(dst != 0);
 
+	D3D10_BUFFER_DESC desc;
+	reinterpret_cast<ID3D10Buffer *>(dst.handle)->GetDesc(&desc);
 	if (UINT64_MAX == size)
-	{
-		D3D10_BUFFER_DESC desc;
-		reinterpret_cast<ID3D10Buffer *>(dst.handle)->GetDesc(&desc);
-		size = desc.ByteWidth;
-	}
+		size = desc.ByteWidth - dst_offset;
 
 	assert(dst_offset <= std::numeric_limits<UINT>::max() && size <= std::numeric_limits<UINT>::max());
 
@@ -565,7 +566,7 @@ void reshade::d3d10::device_impl::update_buffer_region(const void *data, api::re
 
 	const D3D10_BOX box = { static_cast<UINT>(dst_offset), 0, 0, static_cast<UINT>(dst_offset + size), 1, 1 };
 
-	_orig->UpdateSubresource(reinterpret_cast<ID3D10Resource *>(dst.handle), 0, dst_offset != 0 ? &box : nullptr, data, static_cast<UINT>(size), 0);
+	_orig->UpdateSubresource(reinterpret_cast<ID3D10Resource *>(dst.handle), 0, dst_offset == 0 && size == desc.ByteWidth ? nullptr : &box, data, static_cast<UINT>(size), 0);
 }
 void reshade::d3d10::device_impl::update_texture_region(const api::subresource_data &data, api::resource dst, uint32_t dst_subresource, const api::subresource_box *dst_box)
 {
@@ -992,6 +993,7 @@ bool reshade::d3d10::device_impl::create_pipeline_layout(uint32_t param_count, c
 			merged_range.binding = params[i].push_constants.binding;
 			merged_range.dx_register_index = params[i].push_constants.dx_register_index;
 			merged_range.dx_register_space = params[i].push_constants.dx_register_space;
+			merged_range.visibility = params[i].push_constants.visibility;
 			merged_range.type = api::descriptor_type::constant_buffer;
 			if (merged_range.dx_register_space != 0)
 				return false;
@@ -1063,10 +1065,11 @@ void reshade::d3d10::device_impl::free_descriptor_tables(uint32_t count, const a
 
 void reshade::d3d10::device_impl::get_descriptor_heap_offset(api::descriptor_table table, uint32_t binding, uint32_t array_offset, api::descriptor_heap *heap, uint32_t *offset) const
 {
-	assert(table != 0 && array_offset == 0 && heap != nullptr && offset != nullptr);
+	assert(table != 0 && array_offset == 0 && heap != nullptr);
 
 	*heap = { 0 }; // Not implemented
-	*offset = binding;
+	if (offset != nullptr)
+		*offset = binding;
 }
 
 void reshade::d3d10::device_impl::copy_descriptor_tables(uint32_t count, const api::descriptor_table_copy *copies)
@@ -1267,13 +1270,15 @@ uint64_t reshade::d3d10::device_impl::get_completed_fence_value(api::fence fence
 
 bool reshade::d3d10::device_impl::wait(api::fence fence, uint64_t value, uint64_t timeout)
 {
-	DWORD timeout_ms = (timeout == UINT64_MAX) ? INFINITE : (timeout / 1000000) & 0xFFFFFFFF;
+	const DWORD timeout_ms = (timeout == UINT64_MAX) ? INFINITE : (timeout / 1000000) & 0xFFFFFFFF;
 
 	if (fence.handle & 1)
 	{
 		const auto impl = reinterpret_cast<fence_impl *>(fence.handle ^ 1);
 		if (value > impl->current_value)
 			return false;
+
+		const ULONGLONG start_time = GetTickCount64();
 
 		while (true)
 		{
@@ -1283,12 +1288,9 @@ bool reshade::d3d10::device_impl::wait(api::fence fence, uint64_t value, uint64_
 			if (hr != S_FALSE)
 				break;
 
-			if (timeout_ms != INFINITE)
-			{
-				if (timeout_ms == 0)
-					break;
-				timeout_ms -= 1;
-			}
+			// Measure elapsed time, since 'Sleep' may sleep longer than requested
+			if (timeout_ms != INFINITE && (GetTickCount64() - start_time) >= timeout_ms)
+				break;
 
 			Sleep(1);
 		}
@@ -1299,7 +1301,8 @@ bool reshade::d3d10::device_impl::wait(api::fence fence, uint64_t value, uint64_
 	if (com_ptr<IDXGIKeyedMutex> keyed_mutex;
 		SUCCEEDED(reinterpret_cast<IUnknown *>(fence.handle)->QueryInterface(&keyed_mutex)))
 	{
-		return SUCCEEDED(keyed_mutex->AcquireSync(value, timeout_ms));
+		// May return 'WAIT_TIMEOUT' or 'WAIT_ABANDONED', which are not caught by the 'SUCCEEDED' macro
+		return keyed_mutex->AcquireSync(value, timeout_ms) == S_OK;
 	}
 
 	return false;
@@ -1311,6 +1314,8 @@ bool reshade::d3d10::device_impl::signal(api::fence fence, uint64_t value)
 		const auto impl = reinterpret_cast<fence_impl *>(fence.handle ^ 1);
 		if (value < impl->current_value)
 			return false;
+		// Event queries are looked up via the fence value, so this only works if each signal increments the value by one
+		assert(value == impl->current_value + 1);
 		impl->current_value = value;
 
 		impl->event_queries[value % std::size(impl->event_queries)]->End();

@@ -10,7 +10,7 @@
 namespace reshadefx
 {
 	/// <summary>
-	/// Structure which encapsulates a parsed value type
+	/// Structure which encapsulates a parsed value type.
 	/// </summary>
 	struct type
 	{
@@ -92,6 +92,7 @@ namespace reshadefx
 		bool is_signed() const { return base == t_min16int || base == t_int || (base >= t_sampler1d_int && base <= t_sampler3d_int) || (base >= t_storage1d_int && base <= t_storage3d_int) || is_floating_point(); }
 		bool is_unsigned() const { return base == t_min16uint || base == t_uint || (base >= t_sampler1d_uint && base <= t_sampler3d_uint) || (base >= t_storage1d_uint && base <= t_storage3d_uint); }
 
+		bool is_string() const { return base == t_string; }
 		bool is_struct() const { return base == t_struct; }
 		bool is_object() const { return is_texture() || is_sampler() || is_storage(); }
 		bool is_texture() const { return base >= t_texture1d && base <= t_texture3d; }
@@ -112,7 +113,7 @@ namespace reshadefx
 
 		friend bool operator==(const type &lhs, const type &rhs)
 		{
-			return lhs.base == rhs.base && lhs.rows == rhs.rows && lhs.cols == rhs.cols && lhs.array_length == rhs.array_length && lhs.struct_definition == rhs.struct_definition;
+			return lhs.base == rhs.base && lhs.rows == rhs.rows && lhs.cols == rhs.cols && lhs.array_length == rhs.array_length && lhs.base_definition.struct_type == rhs.base_definition.struct_type;
 		}
 		friend bool operator!=(const type &lhs, const type &rhs)
 		{
@@ -129,12 +130,17 @@ namespace reshadefx
 		uint32_t qualifiers : 16;
 		// Number of elements if this is an array type, 0xFFFFFFFF if it is an unsized array
 		uint32_t array_length;
-		// ID of the matching struct if this is a struct type
-		uint32_t struct_definition;
+
+		// Definition of the corresponding function or struct type
+		union
+		{
+			const struct function *function;
+			const struct struct_type *struct_type;
+		} base_definition;
 	};
 
 	/// <summary>
-	/// Structure which encapsulates a parsed constant value
+	/// Structure which encapsulates a parsed constant value.
 	/// </summary>
 	struct constant
 	{
@@ -152,7 +158,7 @@ namespace reshadefx
 	};
 
 	/// <summary>
-	/// Structures which keeps track of the access chain of an expression
+	/// Structures which keeps track of the access chain of an expression.
 	/// </summary>
 	struct expression
 	{
@@ -215,6 +221,11 @@ namespace reshadefx
 		/// <param name="type">Type to cast the expression to.</param>
 		void add_cast_operation(const reshadefx::type &type);
 		/// <summary>
+		/// Adds a cast operation to the current access chain.
+		/// </summary>
+		/// <param name="cast_base">Base type to cast the expression to (keeping its dimensions).</param>
+		void add_cast_operation(reshadefx::type::datatype cast_base);
+		/// <summary>
 		/// Adds a structure member lookup to the current access chain.
 		/// </summary>
 		/// <param name="index">Index of the member to dereference.</param>
@@ -226,16 +237,21 @@ namespace reshadefx
 		/// <param name="index_expression">SSA ID of the indexing value.</param>
 		void add_dynamic_index_access(uint32_t index_expression);
 		/// <summary>
-		/// Adds an constant index operation to the current access chain.
+		/// Adds a constant index operation to the current access chain.
 		/// </summary>
 		/// <param name="index">Constant indexing value.</param>
 		void add_constant_index_access(unsigned int index);
+		/// <summary>
+		/// Adds an index swizzle operation to the current access chain.
+		/// </summary>
+		/// <param name="index">Constant indexing value.</param>
+		void add_swizzle_access(signed char index);
 		/// <summary>
 		/// Adds a swizzle operation to the current access chain.
 		/// </summary>
 		/// <param name="swizzle">Swizzle for each component. -1 = unused, 0 = x, 1 = y, 2 = z, 3 = w.</param>
 		/// <param name="length">Number of components in the swizzle. The maximum is 4.</param>
-		void add_swizzle_access(const signed char swizzle[4], unsigned int length);
+		void add_swizzle_access(signed char swizzle[4], unsigned int length);
 
 		/// <summary>
 		/// Applies an unary operation to this constant expression.
@@ -249,4 +265,64 @@ namespace reshadefx
 		/// <param name="rhs">Constant value to use as right-hand side of the binary operation.</param>
 		bool evaluate_constant_expression(reshadefx::tokenid op, const reshadefx::constant &rhs);
 	};
+
+	/// <summary>
+	/// Type of a shader entry point.
+	/// </summary>
+	enum class shader_type
+	{
+		unknown,
+		vertex,
+		pixel,
+		compute
+	};
+
+	/// <summary>
+	/// Describes a function defined in effect code.
+	/// </summary>
+	struct function
+	{
+		reshadefx::type return_type = {};
+		uint32_t id = 0;
+		std::string name;
+		std::string unique_name;
+		std::string return_semantic;
+		std::vector<struct member_type> parameter_list;
+		shader_type type = shader_type::unknown;
+		int num_threads[3] = {};
+		std::vector<uint32_t> referenced_samplers;
+		std::vector<uint32_t> referenced_storages;
+		std::vector<uint32_t> referenced_functions;
+	};
+
+	/// <summary>
+	/// Describes a struct member or function parameter.
+	/// </summary>
+	struct member_type
+	{
+		reshadefx::type type = {};
+		uint32_t id = 0;
+		std::string name;
+		std::string semantic;
+		reshadefx::location location;
+		bool has_default_value = false;
+		reshadefx::constant default_value = {};
+	};
+
+	/// <summary>
+	/// Describes a structure type defined in effect code.
+	/// </summary>
+	struct struct_type
+	{
+		uint32_t id = 0;
+		std::string name;
+		std::string unique_name;
+		std::vector<struct member_type> member_list;
+	};
+}
+
+namespace reshadefx::effect
+{
+	struct pass;
+	struct annotation;
 }

@@ -35,7 +35,7 @@ bool reshade::ini_file::load()
 	// Clear when file does not exist too
 	_sections.clear();
 
-	FILE *const file = utils::open_file(_path, "r", utils::file_share_mode::read_only);
+	FILE *const file = _wfsopen(_path.c_str(), L"r", SH_DENYWR);
 	if (file == nullptr)
 		return false;
 
@@ -205,7 +205,7 @@ bool reshade::ini_file::save()
 		}
 	}
 
-	FILE *const file = utils::open_file(_path, "w", utils::file_share_mode::read_only);
+	FILE *const file = _wfsopen(_path.c_str(), L"w", SH_DENYWR);
 	if (file == nullptr)
 		return false;
 	const size_t file_size_written = fwrite(data.data(), 1, data.size(), file);
@@ -225,7 +225,8 @@ bool reshade::ini_file::flush_cache()
 {
 	bool success = true;
 
-	const std::shared_lock<std::shared_mutex> lock(s_ini_cache_mutex);
+	// Saving modifies the files, so need exclusive access
+	const std::unique_lock<std::shared_mutex> lock(s_ini_cache_mutex);
 
 	// Save all files that were modified in one second intervals
 	for (auto &file : s_ini_cache)
@@ -239,7 +240,7 @@ bool reshade::ini_file::flush_cache(const std::filesystem::path &path)
 {
 	assert(!path.empty() && path.is_absolute());
 
-	const std::shared_lock<std::shared_mutex> lock(s_ini_cache_mutex);
+	const std::unique_lock<std::shared_mutex> lock(s_ini_cache_mutex);
 
 	const auto it = s_ini_cache.find(path);
 	return it != s_ini_cache.end() && it->second->save();

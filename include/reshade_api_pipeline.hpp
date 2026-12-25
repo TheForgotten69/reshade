@@ -471,7 +471,7 @@ namespace reshade::api
 
 		/// <summary>
 		/// Number of entries in the <see cref="spec_constant_ids"/> and <see cref="spec_constant_values"/> arrays.
-		/// This is meaningful only when the shader binary is a SPIR-V module and is ignored otherwise.
+		/// This is meaningful only when the shader binary is a SPIR-V module or the shader source is GLSL code, and is ignored otherwise.
 		/// </summary>
 		uint32_t spec_constants = 0;
 		/// <summary>
@@ -1223,12 +1223,12 @@ namespace reshade::api
 	{
 		/// <summary>
 		/// Number of samples that passed the depth and stencil tests between beginning and end of the query.
-		/// Data is a 64-bit unsigned integer value.
+		/// Data is a 32-bit (D3D9) or 64-bit unsigned integer value.
 		/// </summary>
 		occlusion = 0,
 		/// <summary>
 		/// Zero if no samples passed, one if at least one sample passed the depth and stencil tests between beginning and end of the query.
-		/// Data is a 64-bit unsigned integer value.
+		/// Data is a 32-bit (D3D10/D3D11) or 64-bit unsigned integer value.
 		/// </summary>
 		binary_occlusion = 1,
 		/// <summary>

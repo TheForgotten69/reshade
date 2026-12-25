@@ -10,7 +10,7 @@
 #include <charconv>
 
 // Current version of the ReShade API
-#define RESHADE_API_VERSION 20
+#define RESHADE_API_VERSION 21
 
 #if defined(_WIN32)
 #define RESHADE_ADDON_EXPORT __declspec(dllexport)

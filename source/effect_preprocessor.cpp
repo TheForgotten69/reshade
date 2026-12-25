@@ -5,28 +5,16 @@
 
 #include "effect_lexer.hpp"
 #include "effect_preprocessor.hpp"
-#include "platform_utils.hpp"
 #include <limits>
 #include <cstdio> // fclose, fopen, fread, fseek
 #include <cassert>
-#include <algorithm> // std::find_if
+#include <algorithm> // std::find_if, std::replace
 
-#if defined(__linux__)
+#ifndef _WIN32
 	// On Linux systems the native path encoding is UTF-8 already, so no conversion necessary
 	#define u8path(p) path(p)
 	#define u8string() string()
 #endif
-
-namespace
-{
-	std::filesystem::path path_from_effect_literal(std::string literal)
-	{
-#if defined(__linux__)
-			std::replace(literal.begin(), literal.end(), '\\', '/');
-#endif
-		return std::filesystem::u8path(literal);
-	}
-}
 
 enum op_type
 {
@@ -47,9 +35,9 @@ enum op_type
 	op_rightshift,
 	op_add,
 	op_subtract,
-	op_modulo,
-	op_divide,
 	op_multiply,
+	op_divide,
+	op_modulo,
 	op_plus,
 	op_negate,
 	op_not,
@@ -66,18 +54,31 @@ enum macro_replacement
 };
 
 static const int s_precedence_lookup[] = {
-	0, 1, 2, 3, 4, // bitwise operators
-	5, 6, 7, 7, 7, 7, // logical operators
-	8, 8, // left shift, right shift
-	9, 9, // add, subtract
-	10, 10, 10, // modulo, divide, multiply
-	11, 11, 11, 11 // unary operators
+	2, 3, 4, 5, 6, // bitwise operators
+	7, 7, 8, 8, 8, 8, // logical operators
+	9, 9, // left shift, right shift
+	10, 10, // add, subtract
+	11, 11, 11, // multiply, divide, modulo
+	12, 12, 12, 12 // unary operators
 };
+
+static std::filesystem::path path_from_literal(std::string literal)
+{
+#ifndef _WIN32
+	// Effects written on Windows may use backslashes as path separator
+	std::replace(literal.begin(), literal.end(), '\\', '/');
+#endif
+	return std::filesystem::u8path(literal);
+}
 
 static bool read_file(const std::filesystem::path &path, std::string &file_data)
 {
 	// Read file contents into memory
-	FILE *const file = reshade::utils::open_file(path, "rb", reshade::utils::file_share_mode::read_only);
+#ifndef _WIN32
+	FILE *const file = fopen(path.c_str(), "rb");
+#else
+	FILE *const file = _wfsopen(path.c_str(), L"rb", SH_DENYWR);
+#endif
 	if (file == nullptr)
 		return false;
 
@@ -107,11 +108,10 @@ static bool read_file(const std::filesystem::path &path, std::string &file_data)
 	return true;
 }
 
-template <char ESCAPE_CHAR = '\\'>
 static std::string escape_string(std::string s)
 {
-	for (size_t offset = 0; (offset = s.find(ESCAPE_CHAR, offset)) != std::string::npos; offset += 2)
-		s.insert(offset, "\\", 1);
+	for (size_t offset = 0; (offset = s.find_first_of("\\\"", offset)) != std::string::npos; offset += 2)
+		s.insert(offset, 1, '\\');
 	return '\"' + s + '\"';
 }
 
@@ -275,6 +275,9 @@ void reshadefx::preprocessor::consume()
 	// Set current token
 	_token = std::move(input.next_token);
 	_current_token_raw_data = input.lexer->input_string().substr(_token.offset, _token.length);
+	// Comments are turned into whitespace by the lexer, but keep their text, so replace that with a single space
+	if (_token == tokenid::space && _current_token_raw_data[0] == '/')
+		_current_token_raw_data = ' ';
 
 	// Get the next token
 	input.next_token = input.lexer->lex();
@@ -313,11 +316,23 @@ void reshadefx::preprocessor::consume_until(tokenid tokid)
 
 bool reshadefx::preprocessor::accept(tokenid tokid, bool ignore_whitespace)
 {
-	if (ignore_whitespace)
+	if (ignore_whitespace && peek(tokenid::space))
 	{
+		token prev_token = _token;
+		std::string prev_token_raw_data = _current_token_raw_data;
+
 		while (peek(tokenid::space))
 		{
 			consume();
+			prev_token_raw_data += _current_token_raw_data;
+		}
+
+		// Restore the previous token if the expected token does not follow the whitespace (but keep the consumed whitespace with it, so that it is still part of the output)
+		if (tokid != tokenid::space && !peek(tokid))
+		{
+			_token = std::move(prev_token);
+			_current_token_raw_data = std::move(prev_token_raw_data);
+			return false;
 		}
 	}
 
@@ -358,6 +373,7 @@ bool reshadefx::preprocessor::expect(tokenid tokid)
 void reshadefx::preprocessor::parse()
 {
 	std::string line;
+	uint32_t line_start = 0;
 
 	// Consume all tokens in the input
 	while (!peek(tokenid::end_of_file))
@@ -368,92 +384,71 @@ void reshadefx::preprocessor::parse()
 
 		const bool skip = !_if_stack.empty() && _if_stack.back().skipping;
 
+		// Ignore token if the current section is disabled, except for conditional directives, which need to be processed to keep track of nesting
+		if (skip && (_token < tokenid::hash_if || _token > tokenid::hash_endif))
+			continue;
+
+		// Keep track of the line the current output line starts on, since it may end on a later one (e.g. when a macro invocation spans multiple lines)
+		if (line.empty())
+			line_start = _token.location.line;
+
+		bool success = true;
+
 		switch (_token)
 		{
 		case tokenid::hash_if:
-			parse_if();
-			if (!skip && !expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
-		case tokenid::hash_ifdef:
-			parse_ifdef();
-			if (!skip && !expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
-		case tokenid::hash_ifndef:
-			parse_ifndef();
-			if (!skip && !expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
-		case tokenid::hash_else:
-			parse_else();
-			if (!skip && !expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
-		case tokenid::hash_elif:
-			parse_elif();
-			if (!skip && !expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
-		case tokenid::hash_endif:
-			parse_endif();
-			if (!skip && !expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
-		default:
-			// All other tokens are handled below
+			success = parse_if();
 			break;
-		}
+		case tokenid::hash_ifdef:
+			success = parse_ifdef();
+			break;
+		case tokenid::hash_ifndef:
+			success = parse_ifndef();
+			break;
+		case tokenid::hash_else:
+			success = parse_else();
+			break;
+		case tokenid::hash_elif:
+			success = parse_elif();
+			break;
+		case tokenid::hash_endif:
+			success = parse_endif();
+			break;
 
-		if (skip)
-			// Ignore token since the current section is disabled
-			continue;
-
-		switch (_token)
-		{
 		case tokenid::hash_def:
-			parse_def();
-			if (!expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
+			success = parse_def();
+			break;
 		case tokenid::hash_undef:
-			parse_undef();
-			if (!expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
+			success = parse_undef();
+			break;
 		case tokenid::hash_error:
-			parse_error();
-			if (!expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
+			success = parse_error();
+			break;
 		case tokenid::hash_warning:
-			parse_warning();
-			if (!expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
+			success = parse_warning();
+			break;
 		case tokenid::hash_pragma:
-			parse_pragma();
-			if (!expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
+			success = parse_pragma();
+			break;
+
 		case tokenid::hash_include:
 			parse_include();
 			continue;
+
 		case tokenid::hash_unknown:
 			// Standalone "#" is valid and should be ignored
 			if (_token.length != 0)
 				error(_token.location, "unrecognized preprocessing directive '" + _token.literal_as_string + '\'');
-			if (!expect(tokenid::end_of_line))
-				consume_until(tokenid::end_of_line);
-			continue;
+			break;
+
 		case tokenid::end_of_line:
 			if (line.empty())
 				continue; // Do not append empty lines to output, instead emit "#line" statements
 			_output_location.line++;
-			if (_token.location.line != _output_location.line)
+			if (line_start != _output_location.line)
 			{
-				_output += "#line " + std::to_string(_token.location.line) + '\n';
-				_output_location.line = _token.location.line;
+				_output += "#line " + std::to_string(line_start) + '\n';
+				_output_location.line = line_start;
 			}
 			_output += line;
 			_output += '\n';
@@ -465,8 +460,12 @@ void reshadefx::preprocessor::parse()
 			[[fallthrough]];
 		default:
 			line += _current_token_raw_data;
-			break;
+			continue;
 		}
+
+		// Directives have to end at the end of the line (rest of the line is ignored when a directive failed to parse or in a disabled section)
+		if (!skip && (!success || !expect(tokenid::end_of_line)))
+			consume_until(tokenid::end_of_line);
 	}
 
 	// Append the last line after the EOF token was reached to the output
@@ -474,54 +473,66 @@ void reshadefx::preprocessor::parse()
 	_output += '\n';
 }
 
-void reshadefx::preprocessor::parse_def()
+bool reshadefx::preprocessor::parse_def()
 {
 	if (!expect(tokenid::identifier))
-		return;
+		return false;
+
 	if (_token.literal_as_string == "defined")
-		return warning(_token.location, "macro name 'defined' is reserved");
+	{
+		warning(_token.location, "macro name 'defined' is reserved");
+		return true;
+	}
 
 	const location location = std::move(_token.location);
-
-	macro definition;
-	const std::string macro_name = std::move(_token.literal_as_string);
+	std::pair<std::string, macro> definition = { std::move(_token.literal_as_string), macro() };
 
 	// Only create function-like macro if the parenthesis follows the macro name without any whitespace between
 	if (accept(tokenid::parenthesis_open, false))
 	{
-		definition.is_function_like = true;
+		definition.second.is_function_like = true;
 
 		while (accept(tokenid::identifier))
 		{
-			definition.parameters.push_back(_token.literal_as_string);
+			definition.second.parameters.push_back(_token.literal_as_string);
 
 			if (!accept(tokenid::comma))
 				break;
 		}
 
 		if (accept(tokenid::ellipsis))
-			definition.is_variadic = true;
+			definition.second.is_variadic = true;
 
 		if (!expect(tokenid::parenthesis_close))
-			return;
+			return false;
 	}
 
-	create_macro_replacement_list(definition);
+	const bool success = create_macro_replacement_list(definition.second);
 
-	if (!add_macro_definition(macro_name, definition))
-		return error(location, "redefinition of '" + macro_name + "'");
+	if (!add_macro_definition(definition.first, definition.second))
+	{
+		error(location, "redefinition of '" + definition.first + "'");
+	}
+
+	return success;
 }
-void reshadefx::preprocessor::parse_undef()
+bool reshadefx::preprocessor::parse_undef()
 {
 	if (!expect(tokenid::identifier))
-		return;
+		return false;
+
 	if (_token.literal_as_string == "defined")
-		return warning(_token.location, "macro name 'defined' is reserved");
+	{
+		warning(_token.location, "macro name 'defined' is reserved");
+		return true;
+	}
 
 	_macros.erase(_token.literal_as_string);
+
+	return true;
 }
 
-void reshadefx::preprocessor::parse_if()
+bool reshadefx::preprocessor::parse_if()
 {
 	if_level level;
 	level.pp_token = _token;
@@ -538,18 +549,21 @@ void reshadefx::preprocessor::parse_if()
 		// Evaluate expression after updating 'pp_token', so that it points at the beginning # token
 		level.value = evaluate_expression();
 		level.skipping = !level.value;
+
+		// Ignore rest of the line in case expression evaluation failed (but leave the end of line token)
+		while (!peek(tokenid::end_of_line) && !peek(tokenid::end_of_file))
+			consume();
 	}
 
 	_if_stack.push_back(std::move(level));
+
+	return true;
 }
-void reshadefx::preprocessor::parse_ifdef()
+bool reshadefx::preprocessor::parse_ifdef()
 {
 	if_level level;
 	level.pp_token = _token;
 	level.input_index = _current_input_index;
-
-	if (!expect(tokenid::identifier))
-		return;
 
 	const bool parent_skipping = !_if_stack.empty() && _if_stack.back().skipping;
 	if (parent_skipping)
@@ -559,6 +573,9 @@ void reshadefx::preprocessor::parse_ifdef()
 	}
 	else
 	{
+		if (!expect(tokenid::identifier))
+			return false;
+
 		level.value = is_defined(_token.literal_as_string);
 		level.skipping = !level.value;
 
@@ -569,15 +586,14 @@ void reshadefx::preprocessor::parse_ifdef()
 	}
 
 	_if_stack.push_back(std::move(level));
+
+	return true;
 }
-void reshadefx::preprocessor::parse_ifndef()
+bool reshadefx::preprocessor::parse_ifndef()
 {
 	if_level level;
 	level.pp_token = _token;
 	level.input_index = _current_input_index;
-
-	if (!expect(tokenid::identifier))
-		return;
 
 	const bool parent_skipping = !_if_stack.empty() && _if_stack.back().skipping;
 	if (parent_skipping)
@@ -587,6 +603,9 @@ void reshadefx::preprocessor::parse_ifndef()
 	}
 	else
 	{
+		if (!expect(tokenid::identifier))
+			return false;
+
 		level.value = !is_defined(_token.literal_as_string);
 		level.skipping = !level.value;
 
@@ -597,15 +616,23 @@ void reshadefx::preprocessor::parse_ifndef()
 	}
 
 	_if_stack.push_back(std::move(level));
+
+	return true;
 }
-void reshadefx::preprocessor::parse_elif()
+bool reshadefx::preprocessor::parse_elif()
 {
 	if (_if_stack.empty())
-		return error(_token.location, "missing #if for #elif");
+	{
+		error(_token.location, "missing #if for #elif");
+		return false;
+	}
 
 	if_level &level = _if_stack.back();
 	if (level.pp_token == tokenid::hash_else)
-		return error(_token.location, "#elif is not allowed after #else");
+	{
+		error(_token.location, "#elif is not allowed after #else");
+		return false;
+	}
 
 	// Update 'pp_token' before evaluating expression, so that it points at the beginning # token
 	level.pp_token = _token;
@@ -624,16 +651,28 @@ void reshadefx::preprocessor::parse_elif()
 
 		if (!level.value)
 			level.value = condition_result;
+
+		// Ignore rest of the line in case expression evaluation failed (but leave the end of line token)
+		while (!peek(tokenid::end_of_line) && !peek(tokenid::end_of_file))
+			consume();
 	}
+
+	return true;
 }
-void reshadefx::preprocessor::parse_else()
+bool reshadefx::preprocessor::parse_else()
 {
 	if (_if_stack.empty())
-		return error(_token.location, "missing #if for #else");
+	{
+		error(_token.location, "missing #if for #else");
+		return false;
+	}
 
 	if_level &level = _if_stack.back();
 	if (level.pp_token == tokenid::hash_else)
-		return error(_token.location, "#else is not allowed after #else");
+	{
+		error(_token.location, "#else is not allowed after #else");
+		return false;
+	}
 
 	level.pp_token = _token;
 	level.input_index = _current_input_index;
@@ -651,40 +690,51 @@ void reshadefx::preprocessor::parse_else()
 		if (!level.value)
 			level.value = true;
 	}
+
+	return true;
 }
-void reshadefx::preprocessor::parse_endif()
+bool reshadefx::preprocessor::parse_endif()
 {
 	if (_if_stack.empty())
-		return error(_token.location, "missing #if for #endif");
+	{
+		error(_token.location, "missing #if for #endif");
+		return false;
+	}
 
 	_if_stack.pop_back();
+
+	return true;
 }
 
-void reshadefx::preprocessor::parse_error()
+bool reshadefx::preprocessor::parse_error()
 {
 	const location keyword_location = std::move(_token.location);
 
 	if (!expect(tokenid::string_literal))
-		return;
+		return false;
 
 	error(keyword_location, _token.literal_as_string);
+
+	return true;
 }
-void reshadefx::preprocessor::parse_warning()
+bool reshadefx::preprocessor::parse_warning()
 {
 	const location keyword_location = std::move(_token.location);
 
 	if (!expect(tokenid::string_literal))
-		return;
+		return false;
 
 	warning(keyword_location, _token.literal_as_string);
+
+	return true;
 }
 
-void reshadefx::preprocessor::parse_pragma()
+bool reshadefx::preprocessor::parse_pragma()
 {
 	const location keyword_location = std::move(_token.location);
 
 	if (!expect(tokenid::identifier))
-		return;
+		return false;
 
 	std::string pragma = std::move(_token.literal_as_string);
 
@@ -696,11 +746,15 @@ void reshadefx::preprocessor::parse_pragma()
 			continue;
 
 		// Collapse all whitespace down to a single space
-		if (_token == tokenid::space)
-			pragma += ' ';
-		else
+		if (_token != tokenid::space)
 			pragma += _current_token_raw_data;
+		else if (pragma.back() != ' ')
+			pragma += ' ';
 	}
+
+	// Trim whitespace following the pragma (e.g. before a comment)
+	if (pragma.back() == ' ')
+		pragma.pop_back();
 
 	if (pragma == "once")
 	{
@@ -710,11 +764,13 @@ void reshadefx::preprocessor::parse_pragma()
 		{
 			file_it->second.clear();
 		}
-		return;
+		return true;
 	}
 
 	// Convert preprocessor pragma directive to pragma operator
-	_output += "_Pragma(\"" + pragma + "\")\n";
+	_output += "_Pragma(" + escape_string(pragma) + ")\n";
+
+	return true;
 }
 
 void reshadefx::preprocessor::parse_include()
@@ -737,7 +793,7 @@ void reshadefx::preprocessor::parse_include()
 		return;
 	}
 
-	std::filesystem::path file_name = path_from_effect_literal(_token.literal_as_string);
+	std::filesystem::path file_name = path_from_literal(_token.literal_as_string);
 	std::filesystem::path file_path = std::filesystem::u8path(_output_location.source);
 	file_path.replace_filename(file_name);
 
@@ -746,6 +802,9 @@ void reshadefx::preprocessor::parse_include()
 		for (const std::filesystem::path &include_path : _include_paths)
 			if (std::filesystem::exists(file_path = include_path / file_name, ec))
 				break;
+
+	// Normalize path, so that the same file is identified by the same name regardless of how it was found (e.g. for "#pragma once" and the recursion check below)
+	file_path = file_path.lexically_normal();
 
 	const std::string file_path_string = file_path.u8string();
 
@@ -792,7 +851,7 @@ bool reshadefx::preprocessor::evaluate_expression()
 
 	size_t rpn_index = 0;
 	size_t stack_index = 0;
-	const size_t STACK_SIZE = 128;
+	constexpr size_t STACK_SIZE = 128;
 	rpn_token rpn[STACK_SIZE];
 	int stack[STACK_SIZE];
 
@@ -803,7 +862,10 @@ bool reshadefx::preprocessor::evaluate_expression()
 	while (!peek(tokenid::end_of_line) && !peek(tokenid::end_of_file))
 	{
 		if (stack_index >= STACK_SIZE || rpn_index >= STACK_SIZE)
-			return error(_token.location, "expression evaluator ran out of stack space"), false;
+		{
+			error(_token.location, "expression evaluator ran out of stack space");
+			return false;
+		}
 
 		consume();
 
@@ -902,17 +964,26 @@ bool reshadefx::preprocessor::evaluate_expression()
 			while (stack_index > 0)
 			{
 				const int op2 = stack[--stack_index];
-				if (op2 == op_parentheses || rpn_index >= STACK_SIZE)
+				if (op2 == op_parentheses)
 				{
 					parenthesis_matched = true;
 					break;
+				}
+
+				if (rpn_index >= STACK_SIZE)
+				{
+					error(_token.location, "expression evaluator ran out of stack space");
+					return false;
 				}
 
 				rpn[rpn_index++] = { op2, true };
 			}
 
 			if (!parenthesis_matched)
-				return error(_token.location, "unmatched ')'"), false;
+			{
+				error(_token.location, "unmatched ')'");
+				return false;
+			}
 			break;
 		case tokenid::identifier:
 			if (evaluate_identifier_as_macro())
@@ -934,7 +1005,7 @@ bool reshadefx::preprocessor::evaluate_expression()
 				if (!expect(tokenid::string_literal))
 					return false;
 
-				std::filesystem::path file_name = path_from_effect_literal(_token.literal_as_string);
+				std::filesystem::path file_name = path_from_literal(_token.literal_as_string);
 				std::filesystem::path file_path = std::filesystem::u8path(_output_location.source);
 				file_path.replace_filename(file_name);
 
@@ -948,6 +1019,8 @@ bool reshadefx::preprocessor::evaluate_expression()
 							break;
 
 				rpn[rpn_index++] = { std::filesystem::exists(file_path, ec) ? 1 : 0, false };
+				// This evaluates to a value, so a following '+' or '-' is a binary operator
+				previous_token = tokenid::int_literal;
 				continue;
 			}
 			if (_token.literal_as_string == "defined")
@@ -963,6 +1036,8 @@ bool reshadefx::preprocessor::evaluate_expression()
 					return false;
 
 				rpn[rpn_index++] = { is_defined(macro_name) ? 1 : 0, false };
+				// This evaluates to a value, so a following '+' or '-' is a binary operator
+				previous_token = tokenid::int_literal;
 				continue;
 			}
 
@@ -975,7 +1050,10 @@ bool reshadefx::preprocessor::evaluate_expression()
 			break;
 		default:
 			if (op == op_none)
-				return error(_token.location, "invalid expression"), false;
+			{
+				error(_token.location, "invalid expression");
+				return false;
+			}
 
 			while (stack_index > 0)
 			{
@@ -1003,22 +1081,34 @@ bool reshadefx::preprocessor::evaluate_expression()
 	{
 		const int op = stack[--stack_index];
 		if (op == op_parentheses)
-			return error(_token.location, "unmatched ')'"), false;
+		{
+			error(_token.location, "unmatched '('");
+			return false;
+		}
 
 		if (rpn_index >= STACK_SIZE)
-			return error(_token.location, "expression evaluator ran out of stack space"), false;
+		{
+			error(_token.location, "expression evaluator ran out of stack space");
+			return false;
+		}
 
 		rpn[rpn_index++] = { op, true };
 	}
 
 #define IMPLEMENT_PP_UNARY_OPERATION(op) { \
 	if (stack_index < 1) \
-		return error(_token.location, "invalid expression"), 0; \
+	{ \
+		error(_token.location, "invalid expression"); \
+		return false; \
+	} \
 	stack[stack_index - 1] = op stack[stack_index - 1]; \
 	}
 #define IMPLEMENT_PP_BINARY_OPERATION(op) { \
 	if (stack_index < 2) \
-		return error(_token.location, "invalid expression"), 0; \
+	{ \
+		error(_token.location, "invalid expression"); \
+		return false; \
+	} \
 	stack[stack_index - 2] = stack[stack_index - 2] op stack[stack_index - 1]; \
 	stack_index--; \
 	}
@@ -1026,85 +1116,104 @@ bool reshadefx::preprocessor::evaluate_expression()
 	// Evaluate reverse polish notation output
 	for (rpn_token *token = rpn; rpn_index--; token++)
 	{
-		if (token->is_op)
-		{
-			switch (token->value)
-			{
-			case op_or:
-				IMPLEMENT_PP_BINARY_OPERATION(||);
-				break;
-			case op_and:
-				IMPLEMENT_PP_BINARY_OPERATION(&&);
-				break;
-			case op_bitor:
-				IMPLEMENT_PP_BINARY_OPERATION(|);
-				break;
-			case op_bitxor:
-				IMPLEMENT_PP_BINARY_OPERATION(^);
-				break;
-			case op_bitand:
-				IMPLEMENT_PP_BINARY_OPERATION(&);
-				break;
-			case op_not_equal:
-				IMPLEMENT_PP_BINARY_OPERATION(!=);
-				break;
-			case op_equal:
-				IMPLEMENT_PP_BINARY_OPERATION(==);
-				break;
-			case op_less:
-				IMPLEMENT_PP_BINARY_OPERATION(<);
-				break;
-			case op_greater:
-				IMPLEMENT_PP_BINARY_OPERATION(>);
-				break;
-			case op_less_equal:
-				IMPLEMENT_PP_BINARY_OPERATION(<=);
-				break;
-			case op_greater_equal:
-				IMPLEMENT_PP_BINARY_OPERATION(>=);
-				break;
-			case op_leftshift:
-				IMPLEMENT_PP_BINARY_OPERATION(<<);
-				break;
-			case op_rightshift:
-				IMPLEMENT_PP_BINARY_OPERATION(>>);
-				break;
-			case op_add:
-				IMPLEMENT_PP_BINARY_OPERATION(+);
-				break;
-			case op_subtract:
-				IMPLEMENT_PP_BINARY_OPERATION(-);
-				break;
-			case op_modulo:
-				if (stack[stack_index - 1] == 0)
-					return error(_token.location, "right operand of '%' is zero"), 0;
-				IMPLEMENT_PP_BINARY_OPERATION(%);
-				break;
-			case op_divide:
-				if (stack[stack_index - 1] == 0)
-					return error(_token.location, "division by zero"), 0;
-				IMPLEMENT_PP_BINARY_OPERATION(/);
-				break;
-			case op_multiply:
-				IMPLEMENT_PP_BINARY_OPERATION(*);
-				break;
-			case op_plus:
-				IMPLEMENT_PP_UNARY_OPERATION(+);
-				break;
-			case op_negate:
-				IMPLEMENT_PP_UNARY_OPERATION(-);
-				break;
-			case op_not:
-				IMPLEMENT_PP_UNARY_OPERATION(!);
-				break;
-			case op_bitnot:
-				IMPLEMENT_PP_UNARY_OPERATION(~);
-				break;
-			}
-		}
-		else
+		if (!token->is_op)
 		{
 			stack[stack_index++] = token->value;
+			continue;
+		}
+
+		switch (token->value)
+		{
+		case op_or:
+			IMPLEMENT_PP_BINARY_OPERATION(||);
+			break;
+		case op_and:
+			IMPLEMENT_PP_BINARY_OPERATION(&&);
+			break;
+		case op_bitor:
+			IMPLEMENT_PP_BINARY_OPERATION(|);
+			break;
+		case op_bitxor:
+			IMPLEMENT_PP_BINARY_OPERATION(^);
+			break;
+		case op_bitand:
+			IMPLEMENT_PP_BINARY_OPERATION(&);
+			break;
+		case op_not_equal:
+			IMPLEMENT_PP_BINARY_OPERATION(!=);
+			break;
+		case op_equal:
+			IMPLEMENT_PP_BINARY_OPERATION(==);
+			break;
+		case op_less:
+			IMPLEMENT_PP_BINARY_OPERATION(<);
+			break;
+		case op_greater:
+			IMPLEMENT_PP_BINARY_OPERATION(>);
+			break;
+		case op_less_equal:
+			IMPLEMENT_PP_BINARY_OPERATION(<=);
+			break;
+		case op_greater_equal:
+			IMPLEMENT_PP_BINARY_OPERATION(>=);
+			break;
+		case op_leftshift:
+			IMPLEMENT_PP_BINARY_OPERATION(<<);
+			break;
+		case op_rightshift:
+			IMPLEMENT_PP_BINARY_OPERATION(>>);
+			break;
+		case op_add:
+			IMPLEMENT_PP_BINARY_OPERATION(+);
+			break;
+		case op_subtract:
+			IMPLEMENT_PP_BINARY_OPERATION(-);
+			break;
+		case op_multiply:
+			IMPLEMENT_PP_BINARY_OPERATION(*);
+			break;
+		case op_divide:
+			if (stack_index >= 2 && stack[stack_index - 1] == 0)
+			{
+				error(_token.location, "division by zero");
+				return false;
+			}
+			// Division by -1 is a negation, handle that separately to avoid the integer overflow exception for INT_MIN / -1
+			if (stack_index >= 2 && stack[stack_index - 1] == -1)
+			{
+				stack_index--;
+				IMPLEMENT_PP_UNARY_OPERATION(-);
+				break;
+			}
+			IMPLEMENT_PP_BINARY_OPERATION(/);
+			break;
+		case op_modulo:
+			if (stack_index >= 2 && stack[stack_index - 1] == 0)
+			{
+				error(_token.location, "right operand of '%' is zero");
+				return false;
+			}
+			// Remainder of a division by -1 is always zero, handle that separately to avoid the integer overflow exception for INT_MIN % -1
+			if (stack_index >= 2 && stack[stack_index - 1] == -1)
+			{
+				stack_index--;
+				stack[stack_index - 1] = 0;
+				break;
+			}
+			IMPLEMENT_PP_BINARY_OPERATION(%);
+			break;
+		case op_plus:
+			IMPLEMENT_PP_UNARY_OPERATION(+);
+			break;
+		case op_negate:
+			IMPLEMENT_PP_UNARY_OPERATION(-);
+			break;
+		case op_not:
+			IMPLEMENT_PP_UNARY_OPERATION(!);
+			break;
+		case op_bitnot:
+			IMPLEMENT_PP_UNARY_OPERATION(~);
+			break;
 		}
 	}
 
@@ -1112,7 +1221,10 @@ bool reshadefx::preprocessor::evaluate_expression()
 #undef IMPLEMENT_PP_BINARY_OPERATION
 
 	if (stack_index != 1)
-		return error(_token.location, "invalid expression"), false;
+	{
+		error(_token.location, "invalid expression");
+		return false;
+	}
 
 	return stack[0] != 0;
 }
@@ -1167,7 +1279,10 @@ bool reshadefx::preprocessor::evaluate_identifier_as_macro()
 
 	const location macro_location = _token.location;
 	if (_recursion_count++ >= 256)
-		return error(macro_location, "macro recursion too high"), false;
+	{
+		error(macro_location, "macro recursion too high");
+		return false;
+	}
 
 	std::vector<std::string> arguments;
 	if (macro_it->second.is_function_like)
@@ -1184,12 +1299,20 @@ bool reshadefx::preprocessor::evaluate_identifier_as_macro()
 			accept(tokenid::space);
 
 			if (accept(tokenid::parenthesis_close))
-				break; // Special case for when there are no arguments
+			{
+				// An argument is empty if there is nothing between the parentheses or after the last comma
+				if (!macro_it->second.parameters.empty())
+					arguments.emplace_back();
+				break;
+			}
 
 			while (true)
 			{
 				if (peek(tokenid::end_of_file))
-					return error(macro_location, "unexpected end of file in macro expansion"), false;
+				{
+					error(macro_location, "unexpected end of file in macro expansion");
+					return false;
+				}
 
 				// Consume all tokens of the argument
 				consume();
@@ -1201,11 +1324,11 @@ bool reshadefx::preprocessor::evaluate_identifier_as_macro()
 				if (_token == tokenid::parenthesis_close && --parentheses_level < 0)
 					break;
 
-				// Collapse all whitespace down to a single space
-				if (_token == tokenid::space)
-					argument += ' ';
-				else
+				// Collapse all whitespace (including line breaks in arguments spanning multiple lines) down to a single space
+				if (_token != tokenid::space && _token != tokenid::end_of_line)
 					argument += _current_token_raw_data;
+				else if (!argument.empty() && argument.back() != ' ')
+					argument += ' ';
 			}
 
 			// Trim whitespace following the argument
@@ -1266,7 +1389,7 @@ void reshadefx::preprocessor::expand_macro(const std::string &name, const macro 
 			if (definition.is_variadic)
 			{
 				// The concatenation operator has a special meaning when placed between a comma and a variable argument, deleting the preceding comma
-				if (type == macro_replacement_concat && input.back() == ',')
+				if (type == macro_replacement_concat && !input.empty() && input.back() == ',')
 					input.pop_back();
 				if (type == macro_replacement_stringize)
 					input += "\"\"";
@@ -1284,21 +1407,20 @@ void reshadefx::preprocessor::expand_macro(const std::string &name, const macro 
 				// Consume all tokens of the argument (until the end marker is reached)
 				consume();
 
-				if (_token == tokenid::unknown) // 'macro_replacement_argument' is 'tokenid::unknown'
+				if (_token == tokenid::unknown && _current_token_raw_data[0] == macro_replacement_argument)
 					break;
 				if (_token == tokenid::identifier && evaluate_identifier_as_macro())
 					continue;
 
 				input += _current_token_raw_data;
 			}
-			assert(_current_token_raw_data[0] == macro_replacement_argument);
 			break;
 		case macro_replacement_concat:
 			input += arguments[index];
 			break;
 		case macro_replacement_stringize:
-			// Adds backslashes to escape quotes
-			input += escape_string<'\"'>(arguments[index]);
+			// Adds backslashes to escape quotes and backslashes
+			input += escape_string(arguments[index]);
 			break;
 		}
 	}
@@ -1309,11 +1431,14 @@ void reshadefx::preprocessor::expand_macro(const std::string &name, const macro 
 	_input_stack[_current_input_index].hidden_macros.insert(name);
 }
 
-void reshadefx::preprocessor::create_macro_replacement_list(macro &definition)
+bool reshadefx::preprocessor::create_macro_replacement_list(macro &definition)
 {
 	// Since the number of parameters is encoded in the string, it may not exceed the available size of a char
-	if (definition.parameters.size() >= std::numeric_limits<unsigned char>::max())
-		return error(_token.location, "too many macro parameters");
+	if (definition.parameters.size() >= static_cast<size_t>(std::numeric_limits<char>::max()))
+	{
+		error(_token.location, "too many macro parameters");
+		return false;
+	}
 
 	// Ignore whitespace preceding the replacement list
 	accept(tokenid::space);
@@ -1330,9 +1455,15 @@ void reshadefx::preprocessor::create_macro_replacement_list(macro &definition)
 			if (accept(tokenid::hash, false))
 			{
 				if (definition.replacement_list.empty())
-					return error(_token.location, "## cannot appear at start of macro expansion");
+				{
+					error(_token.location, "## cannot appear at start of macro expansion");
+					return false;
+				}
 				if (peek(tokenid::end_of_line))
-					return error(_token.location, "## cannot appear at end of macro expansion");
+				{
+					error(_token.location, "## cannot appear at end of macro expansion");
+					return false;
+				}
 
 				// Remove any whitespace preceding or following the concatenation operator (so "a ## b" becomes "ab")
 				if (definition.replacement_list.back() == ' ')
@@ -1348,11 +1479,14 @@ void reshadefx::preprocessor::create_macro_replacement_list(macro &definition)
 			if (definition.is_function_like)
 			{
 				if (!expect(tokenid::identifier))
-					return;
+					return false;
 
 				const auto it = std::find(definition.parameters.begin(), definition.parameters.end(), _token.literal_as_string);
 				if (it == definition.parameters.end() && !(definition.is_variadic && _token.literal_as_string == "__VA_ARGS__"))
-					return error(_token.location, "# must be followed by parameter name");
+				{
+					error(_token.location, "# must be followed by parameter name");
+					return false;
+				}
 
 				// Start a # stringize operator
 				definition.replacement_list += macro_replacement_start;
@@ -1364,7 +1498,8 @@ void reshadefx::preprocessor::create_macro_replacement_list(macro &definition)
 			break;
 		case tokenid::space:
 			// Collapse all whitespace down to a single space
-			definition.replacement_list += ' ';
+			if (definition.replacement_list.empty() || definition.replacement_list.back() != ' ')
+				definition.replacement_list += ' ';
 			continue;
 		case tokenid::minus:
 			// Special case to handle things like "#define NUM -1\n -NUM", which would otherwise result in "--1", making parsing fail
@@ -1394,4 +1529,6 @@ void reshadefx::preprocessor::create_macro_replacement_list(macro &definition)
 	// Trim whitespace following the replacement list
 	if (definition.replacement_list.size() && definition.replacement_list.back() == ' ')
 		definition.replacement_list.pop_back();
+
+	return true;
 }

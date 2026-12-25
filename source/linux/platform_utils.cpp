@@ -52,16 +52,6 @@ namespace
 	}
 }
 
-FILE *reshade::utils::open_file(const std::filesystem::path &path, const char *mode, file_share_mode)
-{
-	return std::fopen(path.c_str(), mode);
-}
-
-void reshade::utils::local_time(const std::time_t &time, std::tm &result)
-{
-	localtime_r(&time, &result);
-}
-
 std::filesystem::path reshade::utils::find_system_font(const char *family)
 {
 	std::filesystem::path result;
