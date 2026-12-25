@@ -33,7 +33,7 @@ jobs:
 
       - name: Fetch upstream release tags
         run: |
-          git fetch --no-tags https://github.com/crosire/reshade 'refs/tags/v*:refs/tags/v*'
+          git fetch --no-tags --no-recurse-submodules https://github.com/crosire/reshade 'refs/tags/v*:refs/tags/v*'
 
       - name: Install dependencies
         run: |
