@@ -119,6 +119,17 @@ set(RESHADE_SOURCE_WINDOWS
   source/windows/xinput.cpp
 )
 
+# Source files containing Linux-specific code
+set(RESHADE_SOURCE_LINUX
+  source/linux/dll_log.cpp
+  source/linux/dll_main.cpp
+  source/linux/dll_resources.cpp
+  source/linux/game_identity.cpp
+  source/linux/game_identity.hpp
+  source/linux/input.cpp
+  source/platform_utils_linux.cpp
+)
+
 # Source files containing the DirectX hooks and backend
 set(RESHADE_SOURCE_DIRECTX
   source/d2d1/d2d1.cpp
@@ -305,6 +316,7 @@ target_sources(
     $<$<PLATFORM_ID:Windows>:${RESHADE_SOURCE_OPENGL}>
     $<$<PLATFORM_ID:Windows>:${RESHADE_SOURCE_VR}>
     $<$<PLATFORM_ID:Windows>:${RESHADE_SOURCE_WINDOWS}>
+    $<$<PLATFORM_ID:Linux>:${RESHADE_SOURCE_LINUX}>
 )
 
 set_source_files_properties(
@@ -359,6 +371,7 @@ target_compile_definitions(
     $<$<CONFIG:Debug>:_DEBUG>
     $<$<CONFIG:Release>:NDEBUG>
     $<$<NOT:$<PLATFORM_ID:Windows>>:HWND=void*>
+    $<$<PLATFORM_ID:Linux>:RESHADE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}">
 )
 
 if(MSVC)

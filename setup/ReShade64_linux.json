@@ -1,0 +1,17 @@
+{
+	"file_format_version": "1.0.0",
+	"layer": {
+		"name": "VK_LAYER_reshade",
+		"type": "GLOBAL",
+		"library_path": "../../../lib/reshade/ReShade64.so",
+		"api_version": "1.3.268",
+		"implementation_version": "1",
+		"description": "crosire's ReShade post-processing injector for 64-bit",
+		"enable_environment": {
+			"RESHADE_ENABLE": "1"
+		},
+		"disable_environment": {
+			"DISABLE_RESHADE": "1"
+		}
+	}
+}
