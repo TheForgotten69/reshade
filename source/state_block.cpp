@@ -4,7 +4,6 @@
  */
 
 #include "state_block.hpp"
-#ifdef _WIN32
 #include "d3d9/d3d9_impl_state_block.hpp"
 #include "d3d10/d3d10_impl_state_block.hpp"
 #include "d3d11/d3d11_impl_state_block.hpp"
@@ -91,20 +90,3 @@ void reshade::api::capture_state(api::command_list *cmd_list, state_block state_
 		break;
 	}
 }
-#else
-// Only D3D and OpenGL need to restore application state
-void reshade::api::create_state_block(api::device *, state_block *out_state_block)
-{
-	*out_state_block = { 0 };
-}
-void reshade::api::destroy_state_block(api::device *, state_block)
-{
-}
-
-void reshade::api::apply_state(api::command_list *, state_block)
-{
-}
-void reshade::api::capture_state(api::command_list *, state_block)
-{
-}
-#endif

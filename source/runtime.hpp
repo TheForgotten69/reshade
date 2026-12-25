@@ -108,10 +108,10 @@ namespace reshade
 		uint64_t get_frame_count() const { return _frame_count; }
 		const uint8_t *get_key_states() const { return _keys; }
 
-#ifndef __linux__
-		std::unique_lock<std::recursive_mutex> lock_input() { return std::unique_lock<std::recursive_mutex>(_input_mutex); }
-#else
+#ifdef __linux__
 		std::unique_lock<std::recursive_mutex> lock_input();
+#else
+		std::unique_lock<std::recursive_mutex> lock_input() { return std::unique_lock<std::recursive_mutex>(_input_mutex); }
 #endif
 
 		void enumerate_uniform_variables(const char *effect_name, void(*callback)(effect_runtime *runtime, api::effect_uniform_variable variable, void *user_data), void *user_data) final;
@@ -430,6 +430,11 @@ namespace reshade
 
 #if RESHADE_GUI
 		bool update_gamepad_input();
+#ifdef __linux__
+		void init_gui_input();
+		void update_pointer_capture(bool block, bool entire_window);
+		void update_overlay_cursor();
+#endif
 
 		void init_gui();
 		bool init_gui_vr();

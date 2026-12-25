@@ -73,8 +73,18 @@ void reshade::input_backend::set_modifiers(bool ctrl, bool shift, bool alt)
 
 void reshade::input_backend::add_text(uint32_t utf32)
 {
-	if (utf32 != 0 && utf32 <= 0x10FFFF && (utf32 < 0xD800 || utf32 > 0xDFFF))
+	if (utf32 == 0 || utf32 > 0x10FFFF || (utf32 >= 0xD800 && utf32 <= 0xDFFF))
+		return;
+
+	if (utf32 >= 0x10000)
+	{
+		_owner._text_input += static_cast<wchar_t>(0xD800 + ((utf32 - 0x10000) >> 10));
+		_owner._text_input += static_cast<wchar_t>(0xDC00 + ((utf32 - 0x10000) & 0x3FF));
+	}
+	else
+	{
 		_owner._text_input += static_cast<wchar_t>(utf32);
+	}
 }
 
 void reshade::input_backend::add_wheel_delta(int delta)
@@ -102,13 +112,22 @@ void reshade::input_backend::release_pointer()
 void reshade::input_backend::update_key_state(unsigned int key, bool down)
 {
 	uint8_t &state = _owner._keys[key];
-	if (((state & 0x80) != 0) == down)
+	if (is_key_down(key) == down)
 		return;
 
 	_owner._key_transitions.push_back({ key, down });
 	if (down)
-		_owner._key_press_modifiers[key] = (is_key_down(input::key_ctrl) ? 1 : 0) | (is_key_down(input::key_shift) ? 2 : 0) | (is_key_down(input::key_alt) ? 4 : 0);
-	state = (state & (input::key_pressed_in_frame | input::key_released_in_frame)) | (down ? 0x88 | input::key_pressed_in_frame : 0x08 | input::key_released_in_frame);
+	{
+		_owner._key_press_modifiers[key] =
+			(is_key_down(input::key_ctrl) ? input::modifier_ctrl : 0) |
+			(is_key_down(input::key_shift) ? input::modifier_shift : 0) |
+			(is_key_down(input::key_alt) ? input::modifier_alt : 0);
+		state |= input::key_held | input::key_pressed_in_frame;
+	}
+	else
+	{
+		state = (state & input::key_pressed_in_frame) | input::key_released_in_frame;
+	}
 }
 
 void reshade::input_backend::release_keys(bool mouse)
@@ -121,5 +140,5 @@ void reshade::input_backend::release_keys(bool mouse)
 
 	for (unsigned int key = 0; key < std::size(_owner._keys); ++key)
 		if (is_mouse_key(key) == mouse)
-			_owner._keys[key] = (_owner._keys[key] & 0x80) != 0 ? 0x08 : 0;
+			_owner._keys[key] = is_key_down(key) ? input::key_released_in_frame : 0;
 }

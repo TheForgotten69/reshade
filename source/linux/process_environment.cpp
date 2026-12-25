@@ -4,7 +4,6 @@
 #include "dll_log.hpp"
 #include "ini_file.hpp"
 #include "version.h"
-#include <array>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <fstream>
@@ -20,7 +19,6 @@ namespace
 {
 	std::once_flag s_initialize_once;
 	bool s_process_active = false;
-	std::string s_application_id;
 	std::filesystem::path s_config_path;
 	std::filesystem::path s_log_path;
 
@@ -71,16 +69,7 @@ namespace
 				return result;
 		}
 
-		ec.clear();
-		std::array<char, 4096> path = {};
-		const ssize_t length = readlink("/proc/self/exe", path.data(), path.size() - 1);
-		if (length <= 0 || static_cast<size_t>(length) >= path.size() - 1)
-		{
-			ec.assign(errno, std::generic_category());
-			return {};
-		}
-
-		return canonical_path(std::filesystem::u8path(path.data(), path.data() + length), ec);
+		return std::filesystem::read_symlink("/proc/self/exe", ec);
 	}
 
 	std::vector<std::string> command_line()
@@ -127,7 +116,6 @@ bool reshade::process::initialize(const char *vulkan_application_name)
 			std::filesystem::u8path(environment("STEAM_COMPAT_INSTALL_PATH")),
 			std::filesystem::u8path(environment("WINEPREFIX")),
 			environment("RESHADE_PROFILE") });
-		s_application_id = identity.directory_name;
 
 		const std::filesystem::path adjacent_config = g_target_executable_path.parent_path() / "ReShade.ini";
 		if (!identity.wine_host && reshade::utils::normalize_file_name_case(adjacent_config))

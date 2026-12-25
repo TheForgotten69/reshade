@@ -741,25 +741,24 @@ bool reshade::runtime::is_texture_semantic_in_use(const char *semantic) const
 {
 	for (const technique &tech : _techniques)
 	{
-		if (!tech.enabled || tech.effect_index >= _effects.size())
+		if (!tech.enabled || tech.effect_index >= _effects.size() || !_effects[tech.effect_index].compiled)
 			continue;
-		const effect &effect_data = _effects[tech.effect_index];
-		if (!effect_data.compiled)
-			continue;
-		for (size_t permutation_index = 0; permutation_index < tech.permutations.size() && permutation_index < effect_data.permutations.size(); ++permutation_index)
+
+		const std::vector<effect::permutation> &permutations = _effects[tech.effect_index].permutations;
+		for (size_t permutation_index = 0; permutation_index < std::min(tech.permutations.size(), permutations.size()); ++permutation_index)
 		{
-			const reshadefx::effect::effect_module &module = effect_data.permutations[permutation_index].module;
-			for (const technique::pass &pass : tech.permutations[permutation_index].passes)
+			const reshadefx::effect::effect_module &module = permutations[permutation_index].module;
+
+			// Most effects do not have a texture with this semantic, so check that before looking at all the bindings
+			for (const reshadefx::effect::texture &texture : module.textures)
 			{
-				for (const reshadefx::effect::texture_binding &binding : pass.texture_bindings)
-				{
-					if (binding.index >= module.samplers.size())
-						continue;
-					const std::string &texture_name = module.samplers[binding.index].texture_name;
-					for (const reshadefx::effect::texture &texture : module.textures)
-						if ((texture.unique_name == texture_name || texture.name == texture_name) && texture.semantic == semantic)
+				if (texture.semantic != semantic)
+					continue;
+
+				for (const technique::pass &pass : tech.permutations[permutation_index].passes)
+					for (const reshadefx::effect::texture_binding &binding : pass.texture_bindings)
+						if (binding.index < module.samplers.size() && (module.samplers[binding.index].texture_name == texture.unique_name || module.samplers[binding.index].texture_name == texture.name))
 							return true;
-				}
 			}
 		}
 	}

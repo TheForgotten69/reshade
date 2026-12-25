@@ -7,7 +7,6 @@
 
 #include "addon.hpp"
 #include "reshade_events.hpp"
-#include <filesystem>
 
 #if RESHADE_ADDON
 
@@ -35,8 +34,6 @@ namespace reshade
 	/// Pointer to the add-on that is currently executing.
 	/// </summary>
 	extern thread_local const addon_info *addon_current;
-
-	std::filesystem::path get_default_addon_search_path();
 
 	/// <summary>
 	/// Loads any add-ons found in the configured search paths.

@@ -325,7 +325,7 @@ void reshade::x11_input::refresh_keyboard_focus()
 	// Walking the window tree is expensive, so only re-evaluate ancestry when focus moved.
 	const bool surface_related = focus->focus != _last_observed_focus ? contains_window(focus->focus) : _keyboard_window == _window;
 	_last_observed_focus = focus->focus;
-	const bool wine_related = _wine_available && _wine.is_foreground_process();
+	const bool wine_related = !surface_related && _wine_available && _wine.is_foreground_process();
 	_keyboard_window = select_keyboard_window(_window, focus->focus, surface_related, wine_related);
 
 	const bool focused = _keyboard_window != XCB_WINDOW_NONE;

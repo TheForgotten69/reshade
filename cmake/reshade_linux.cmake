@@ -33,8 +33,8 @@ file(WRITE "${RESHADE_GENERATED_INCLUDE_DIR}/version.h"
 #define VERSION_STRING_PRODUCT \"${RESHADE_VERSION_MAJOR}.${RESHADE_VERSION_MINOR}.${RESHADE_VERSION_REVISION}\"
 ")
 
-# The version header is generated above instead
-list(REMOVE_ITEM RESHADE_SOURCE res/version.h)
+# The version header is generated above and the state block only supports D3D and OpenGL
+list(REMOVE_ITEM RESHADE_SOURCE res/version.h source/state_block.cpp)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
@@ -74,13 +74,11 @@ reshade_wayland_protocol(RESHADE_WAYLAND_TABLET "${WAYLAND_PROTOCOLS_DIR}/unstab
 set(RESHADE_LINUX_INPUT_SOURCES
   source/linux/input.cpp
   source/linux/input_backend.cpp
-  source/linux/input_linux.cpp
   source/linux/key_translation.cpp
   source/linux/wayland_clipboard.cpp
   source/linux/wayland_input.cpp
   source/linux/wayland_pointer.cpp
   source/linux/wayland_overlay_surface.cpp
-  source/linux/window_registry.cpp
   source/linux/wine_input_bridge.cpp
   source/linux/x11_input.cpp
   ${RESHADE_WAYLAND_RELATIVE_POINTER}
@@ -145,7 +143,8 @@ function(reshade_configure_linux_target target)
       ${RESHADE_LINUX_INPUT_SOURCES}
       ${RESHADE_LOCALIZATION_HEADER}
       ${RESHADE_LOCALIZATION_SOURCE}
-      source/dll_log.cpp
+      source/linux/addon_loader.cpp
+      source/linux/dll_log.cpp
       source/linux/game_identity.cpp
       source/linux/platform_utils.cpp
       source/linux/process_environment.cpp

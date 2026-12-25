@@ -16,6 +16,7 @@
 #include "localization.hpp"
 #include "platform_utils.hpp"
 #ifdef __linux__
+#include "linux/addon_loader.hpp"
 #include "linux/input.hpp"
 #include "linux/process_environment.hpp"
 #endif
@@ -27,14 +28,6 @@
 #include <algorithm> // std::any_of, std::count_if, std::find, std::find_if, std::max, std::min, std::replace, std::rotate, std::search, std::swap, std::transform
 
 extern bool resolve_path(std::filesystem::path &path, std::error_code &ec, const std::filesystem::path &base = g_reshade_base_path);
-
-namespace
-{
-#if defined(__linux__)
-	const char *imgui_get_clipboard_text(ImGuiContext *ctx) { return reshade::input::get_clipboard_text(ctx->PlatformIO.Platform_ClipboardUserData); }
-	void imgui_set_clipboard_text(ImGuiContext *ctx, const char *text) { reshade::input::set_clipboard_text(ctx->PlatformIO.Platform_ClipboardUserData, text); }
-#endif
-}
 
 static bool string_contains(const std::string_view text, const std::string_view filter)
 {
@@ -128,13 +121,9 @@ void reshade::runtime::init_gui()
 	ImGuiIO &imgui_io = _imgui_context->IO;
 	imgui_io.IniFilename = nullptr;
 	imgui_io.ConfigFlags = ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
-	imgui_io.BackendFlags = ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures;
-#if !defined(__linux__)
-	imgui_io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
-#endif
-#if defined(__linux__)
-	_imgui_context->PlatformIO.Platform_GetClipboardTextFn = imgui_get_clipboard_text;
-	_imgui_context->PlatformIO.Platform_SetClipboardTextFn = imgui_set_clipboard_text;
+	imgui_io.BackendFlags = ImGuiBackendFlags_HasMouseCursors | ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures;
+#ifdef __linux__
+	init_gui_input();
 #endif
 
 	ImGuiStyle &imgui_style = _imgui_context->Style;
@@ -228,31 +217,8 @@ void reshade::runtime::build_font_atlas()
 				_default_font_path = L"C:\\Windows\\Fonts\\mingliu.ttc";
 		}
 	}
-#elif defined(__linux__)
-	if (language.compare(0, 2, "ar") == 0)
-		_default_font_path = reshade::utils::find_system_font("Noto Sans Arabic");
-	else
-	if (language.compare(0, 2, "bg") == 0 ||
-		language.compare(0, 2, "pl") == 0 ||
-		language.compare(0, 2, "ru") == 0 ||
-		language.compare(0, 2, "sl") == 0 ||
-		language.compare(0, 2, "tr") == 0)
-		_default_font_path = reshade::utils::find_system_font("Noto Sans");
-	else
-	if (language.compare(0, 2, "th") == 0)
-		_default_font_path = reshade::utils::find_system_font("Noto Sans Thai");
-	else
-	if (language.compare(0, 2, "ja") == 0)
-		_default_font_path = reshade::utils::find_system_font("Noto Sans CJK JP");
-	else
-	if (language.compare(0, 2, "ko") == 0)
-		_default_font_path = reshade::utils::find_system_font("Noto Sans CJK KR");
-	else
-	if (language.compare(0, 2, "zh") == 0)
-	{
-		const bool traditional = language.find("HK") != std::string::npos || language.find("TW") != std::string::npos || language.find("Hant") != std::string::npos;
-		_default_font_path = reshade::utils::find_system_font(traditional ? "Noto Sans CJK TC" : "Noto Sans CJK SC");
-	}
+#else
+	_default_font_path = utils::find_language_font(language);
 #endif
 #endif
 
@@ -735,8 +701,7 @@ void reshade::runtime::draw_gui()
 		block_keyboard_input(_block_input_next_frame);
 		block_mouse_cursor_warping(_block_input_next_frame);
 #ifdef __linux__
-		if (_primary_input_handler)
-			_input->set_pointer_capture(_block_input_next_frame ? std::vector<input::capture_rect> { { 0.0f, 0.0f, 1.0f, 1.0f } } : std::vector<input::capture_rect> {});
+		update_pointer_capture(_block_input_next_frame, true);
 #endif
 
 		// Discard any input events that were queued (e.g. gamepad state), since they are not processed without a new ImGui frame and would otherwise pile up
@@ -757,15 +722,8 @@ void reshade::runtime::draw_gui()
 	imgui_io.MouseDrawCursor = _show_overlay && (!_should_save_screenshot || !_screenshot_save_gui);
 
 #ifdef __linux__
-	if (_input != nullptr)
-	{
-		_imgui_context->PlatformIO.Platform_ClipboardUserData = _input.get();
-		if (!_input->is_mouse_position_valid() || !_input->needs_overlay_cursor())
-			imgui_io.MouseDrawCursor = false;
-	}
-#endif
-
-#ifdef __linux__
+	if (_input != nullptr && (!_input->is_mouse_position_valid() || !_input->needs_overlay_cursor()))
+		imgui_io.MouseDrawCursor = false;
 	if (_input != nullptr && !_input->is_mouse_position_valid())
 		imgui_io.AddMousePosEvent(-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max());
 	else
@@ -915,11 +873,7 @@ void reshade::runtime::draw_gui()
 	for (ImGuiMouseButton i = 0; i < ImGuiMouseButton_COUNT; i++)
 		imgui_io.AddMouseButtonEvent(i, is_mouse_button_down(i));
 	for (const wchar_t c : _text_input)
-#ifndef _WIN32
-		imgui_io.AddInputCharacter(static_cast<unsigned int>(c));
-#else
 		imgui_io.AddInputCharacterUTF16(c);
-#endif
 
 	ImGui::NewFrame();
 
@@ -1385,19 +1339,8 @@ void reshade::runtime::draw_gui()
 	block_mouse_cursor_warping(_show_overlay || _block_input_next_frame || _block_mouse);
 
 #ifdef __linux__
-	if (_primary_input_handler)
-	{
-		std::vector<input::capture_rect> capture;
-		if (block_input && _input_processing_mode == 2)
-			capture.push_back({ 0.0f, 0.0f, 1.0f, 1.0f });
-		else if (block_input)
-			for (const ImGuiWindow *const window : _imgui_context->Windows)
-				if (window->Active && !window->Hidden && (window->Flags & ImGuiWindowFlags_NoMouseInputs) == 0)
-					capture.push_back({ window->Pos.x / imgui_io.DisplaySize.x, window->Pos.y / imgui_io.DisplaySize.y, window->Size.x / imgui_io.DisplaySize.x, window->Size.y / imgui_io.DisplaySize.y });
-		_input->set_pointer_capture(std::move(capture));
-		static_assert(ImGuiMouseCursor_COUNT == 11, "Update 'wayland_cursor_shape' for the new cursors");
-		_input->set_overlay_cursor(imgui_io.MouseDrawCursor ? ImGuiMouseCursor_None : ImGui::GetMouseCursor());
-	}
+	update_pointer_capture(block_input, _input_processing_mode == 2);
+	update_overlay_cursor();
 #endif
 
 	if (ImDrawData *const draw_data = ImGui::GetDrawData();
@@ -2943,12 +2886,12 @@ void reshade::runtime::draw_gui_statistics()
 void reshade::runtime::draw_gui_log()
 {
 	std::error_code ec;
-	#if defined(__linux__)
+#ifdef __linux__
 	const std::filesystem::path log_path = process::get_log_path();
-	#else
+#else
 	std::filesystem::path log_path = global_config().path();
 	log_path.replace_extension(L".log");
-	#endif
+#endif
 
 	const bool filter_changed = imgui::search_input_box(_log_filter, sizeof(_log_filter), -(ImGui::GetFrameHeight() + 8.0f * ImGui::GetFontSize() + 2 * _imgui_context->Style.ItemSpacing.x));
 
@@ -3149,7 +3092,11 @@ void reshade::runtime::draw_gui_addons()
 	ImGui::AlignTextToFramePadding();
 	ImGui::TextUnformatted(_("This build of ReShade has only limited add-on functionality."));
 #else
+#ifdef __linux__
 	std::filesystem::path addon_search_path = get_default_addon_search_path();
+#else
+	std::filesystem::path addon_search_path = L".\\";
+#endif
 	config.get("ADDON", "AddonPath", addon_search_path);
 	if (imgui::directory_input_box(_("Add-on search path"), addon_search_path, _file_selection_path))
 		config.set("ADDON", "AddonPath", addon_search_path);

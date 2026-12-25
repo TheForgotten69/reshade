@@ -9,7 +9,6 @@
 #include "../source/linux/key_translation.hpp"
 #include "../source/linux/clipboard.hpp"
 #include "../source/linux/paths.hpp"
-#include "../source/linux/addon_paths.hpp"
 #include "../examples/09-depth/generic_depth_detection.hpp"
 #include "../source/vulkan/vulkan_swapchain_override.hpp"
 #include <glad/vulkan.h>
@@ -442,10 +441,12 @@ static void test_wayland_parent_keyboard_focus()
 	// The modifier state at press time is kept, even if released within the same frame.
 	backend.on_modifiers(1u << control_index, 0, 0, 0);
 	assert(owner.is_key_down(input::key_ctrl));
+	owner.next_frame();
+	assert(owner.is_key_down(input::key_ctrl) && !owner.is_key_pressed(input::key_ctrl));
 	backend.on_key(4, home, WL_KEYBOARD_KEY_STATE_PRESSED);
 	backend.on_key(5, home, WL_KEYBOARD_KEY_STATE_RELEASED);
 	backend.on_modifiers(0, 0, 0, 0);
-	assert(owner.is_key_pressed(input::key_home, true, false, false, true));
+	assert(owner.is_key_pressed(input::key_home) && owner.modifiers_at_press(input::key_home) == input::modifier_ctrl);
 
 	backend.on_keyboard_leave();
 	assert(!backend.keyboard_focused());
@@ -509,8 +510,7 @@ static void test_x11_key_and_button_taps()
 	backend.on_raw_key(10, false);
 	backend.on_raw_key(11, false);
 	assert(owner.is_key_pressed(input::key_ctrl) && owner.is_key_released(input::key_ctrl));
-	assert(owner.is_key_pressed(input::key_home, true, false, false, true));
-	assert(!owner.is_key_pressed(input::key_home, false, false, false, true));
+	assert(owner.is_key_pressed(input::key_home) && owner.modifiers_at_press(input::key_home) == input::modifier_ctrl);
 	owner.next_frame();
 
 	backend.on_raw_key(12, true);
@@ -543,12 +543,12 @@ static void test_x11_key_and_button_taps()
 	owner.next_frame();
 
 	backend.on_raw_button(1, true);
-	assert(!owner.is_mouse_button_down(0));
+	assert(!owner.is_key_down(input::key_button_left));
 	input_test_access::set_focus(backend, true, true);
 	backend.on_raw_button(1, true);
 	backend.on_raw_button(1, false);
 	backend.on_raw_button(4, true);
-	assert(owner.is_mouse_button_pressed(0) && owner.is_mouse_button_released(0) && !owner.is_mouse_button_down(0));
+	assert(owner.is_key_pressed(input::key_button_left) && owner.is_key_released(input::key_button_left) && !owner.is_key_down(input::key_button_left));
 	assert(owner.mouse_wheel_delta() == 1);
 	owner.next_frame();
 
@@ -556,7 +556,7 @@ static void test_x11_key_and_button_taps()
 	backend.on_raw_button(3, true);
 	backend.on_raw_key(10, true);
 	input_test_access::release_pointer(backend);
-	assert(!owner.is_mouse_button_down(1) && owner.is_mouse_button_released(1));
+	assert(!owner.is_key_down(input::key_button_right) && owner.is_key_released(input::key_button_right));
 	assert(owner.is_key_down(input::key_home));
 	assert(owner.key_transitions().size() == 1 && owner.key_transitions()[0].key == input::key_home);
 	input_test_access::release_keyboard(backend);

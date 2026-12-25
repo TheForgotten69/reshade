@@ -52,7 +52,7 @@ namespace
 	}
 }
 
-std::filesystem::path reshade::utils::find_system_font(const char *family)
+static std::filesystem::path find_system_font(const char *family)
 {
 	std::filesystem::path result;
 	FcPattern *const pattern = FcNameParse(reinterpret_cast<const FcChar8 *>(family));
@@ -73,6 +73,32 @@ std::filesystem::path reshade::utils::find_system_font(const char *family)
 
 	FcPatternDestroy(pattern);
 	return result;
+}
+
+std::filesystem::path reshade::utils::find_language_font(const std::string &language)
+{
+	const std::string code = language.substr(0, 2);
+	if (code == "zh")
+	{
+		const bool traditional = language.find("HK") != std::string::npos || language.find("TW") != std::string::npos || language.find("Hant") != std::string::npos;
+		return find_system_font(traditional ? "Noto Sans CJK TC" : "Noto Sans CJK SC");
+	}
+
+	constexpr std::pair<const char *, const char *> language_fonts[] = {
+		{ "ar", "Noto Sans Arabic" },
+		{ "bg", "Noto Sans" },
+		{ "pl", "Noto Sans" },
+		{ "ru", "Noto Sans" },
+		{ "sl", "Noto Sans" },
+		{ "tr", "Noto Sans" },
+		{ "th", "Noto Sans Thai" },
+		{ "ja", "Noto Sans CJK JP" },
+		{ "ko", "Noto Sans CJK KR" },
+	};
+	for (const auto &[language_code, family] : language_fonts)
+		if (code == language_code)
+			return find_system_font(family);
+	return {};
 }
 
 bool reshade::utils::open_explorer(const std::filesystem::path &path)

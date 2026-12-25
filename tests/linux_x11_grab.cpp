@@ -81,12 +81,12 @@ int main()
 		xcb_test_fake_input(host, XCB_BUTTON_PRESS, 1, XCB_CURRENT_TIME, screen->root, 0, 0, 0);
 		xcb_test_fake_input(host, XCB_BUTTON_RELEASE, 1, XCB_CURRENT_TIME, screen->root, 0, 0, 0);
 		free(xcb_get_input_focus_reply(host, xcb_get_input_focus(host), nullptr));
-		for (int i = 0; i < 50 && !(owner.is_mouse_button_released(0) && owner.is_key_released(reshade::input::key_home) && owner.mouse_position_x() > start_x); ++i)
+		for (int i = 0; i < 50 && !(owner.is_key_released(reshade::input::key_button_left) && owner.is_key_released(reshade::input::key_home) && owner.mouse_position_x() > start_x); ++i)
 		{
 			backend.next_frame();
 			usleep(1000);
 		}
-		const bool received = owner.is_mouse_button_pressed(0) && owner.is_mouse_button_released(0);
+		const bool received = owner.is_key_pressed(reshade::input::key_button_left) && owner.is_key_released(reshade::input::key_button_left);
 		xcb_ungrab_pointer(host, XCB_CURRENT_TIME);
 		xcb_ungrab_keyboard(host, XCB_CURRENT_TIME);
 		xcb_flush(host);

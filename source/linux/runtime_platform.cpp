@@ -2,6 +2,7 @@
 #include "effect_parser.hpp"
 #include "resources_linux.hpp"
 #include "runtime.hpp"
+#include "state_block.hpp"
 #include "version.h"
 
 #if RESHADE_LOCALIZATION
@@ -20,16 +21,29 @@ void reshadefx::parser::set_codegen_dxbc(unsigned int, bool, int)
 {
 }
 
+// Only D3D and OpenGL need to restore application state
+void reshade::api::create_state_block(api::device *, state_block *out_state_block)
+{
+	*out_state_block = { 0 };
+}
+void reshade::api::destroy_state_block(api::device *, state_block)
+{
+}
+void reshade::api::apply_state(api::command_list *, state_block)
+{
+}
+void reshade::api::capture_state(api::command_list *, state_block)
+{
+}
+
 #if RESHADE_GUI
 bool reshade::runtime::init_gui_vr()
 {
 	return false;
 }
-
 void reshade::runtime::deinit_gui_vr()
 {
 }
-
 void reshade::runtime::draw_gui_vr()
 {
 }
@@ -83,7 +97,8 @@ std::string reshade::resources::load_string(unsigned short id)
 
 std::string reshade::resources::get_current_language()
 {
-	return s_current_language.empty() ? detect_system_language() : s_current_language;
+	static const std::string s_system_language = detect_system_language();
+	return s_current_language.empty() ? s_system_language : s_current_language;
 }
 std::string reshade::resources::set_current_language(const std::string &language)
 {

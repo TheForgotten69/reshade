@@ -44,8 +44,6 @@ namespace reshade
 			key_backspace = 0x08, // VK_BACK
 			key_tab = 0x09, // VK_TAB
 			key_return = 0x0D, // VK_RETURN
-			key_pause = 0x13, // VK_PAUSE
-			key_caps_lock = 0x14, // VK_CAPITAL
 			key_escape = 0x1B, // VK_ESCAPE
 			key_left = 0x25, // VK_LEFT
 			key_right = 0x27, // VK_RIGHT
@@ -55,12 +53,9 @@ namespace reshade
 			key_page_down = 0x22, // VK_NEXT
 			key_end = 0x23, // VK_END
 			key_home = 0x24, // VK_HOME
-			key_print_screen = 0x2C, // VK_SNAPSHOT
 			key_insert = 0x2D, // VK_INSERT
 			key_delete = 0x2E, // VK_DELETE
 			key_application = 0x5D, // VK_APPS
-			key_num_lock = 0x90, // VK_NUMLOCK
-			key_scroll_lock = 0x91, // VK_SCROLL
 
 			key_comma = 0xBC, // VK_OEM_COMMA
 			key_minus = 0xBD, // VK_OEM_MINUS
@@ -87,31 +82,7 @@ namespace reshade
 			key_f11 = 0x7A, // VK_F11
 			key_f12 = 0x7B, // VK_F12
 
-			key_numpad_0 = 0x60, // VK_NUMPAD0
-			key_numpad_1 = 0x61, // VK_NUMPAD1
-			key_numpad_2 = 0x62, // VK_NUMPAD2
-			key_numpad_3 = 0x63, // VK_NUMPAD3
-			key_numpad_4 = 0x64, // VK_NUMPAD4
-			key_numpad_5 = 0x65, // VK_NUMPAD5
-			key_numpad_6 = 0x66, // VK_NUMPAD6
-			key_numpad_7 = 0x67, // VK_NUMPAD7
-			key_numpad_8 = 0x68, // VK_NUMPAD8
-			key_numpad_9 = 0x69, // VK_NUMPAD9
-			key_numpad_multiply = 0x6A, // VK_MULTIPLY
-			key_numpad_add = 0x6B, // VK_ADD
-			key_numpad_subtract = 0x6D, // VK_SUBTRACT
-			key_numpad_decimal = 0x6E, // VK_DECIMAL
-			key_numpad_divide = 0x6F, // VK_DIVIDE
 		};
-		enum button
-		{
-			button_left,
-			button_right,
-			button_middle,
-			button_xbutton1,
-			button_xbutton2,
-		};
-
 		/// <summary>
 		/// A window handle (HWND).
 		/// </summary>
@@ -137,50 +108,36 @@ namespace reshade
 
 		// Before accessing input data with any of the member functions below, first call "lock()" and keep the returned object alive while accessing it.
 
-		bool is_key_down(unsigned int keycode) const;
-		bool is_key_pressed(unsigned int keycode) const;
-		bool is_key_pressed(unsigned int keycode, bool ctrl, bool shift, bool alt, bool force_modifiers = false) const;
-		bool is_key_pressed(const unsigned int key[4], bool force_modifiers = false) const { return is_key_pressed(key[0], key[1] != 0, key[2] != 0, key[3] != 0, force_modifiers); }
-		bool is_key_released(unsigned int keycode) const;
-		bool is_key_repeated(unsigned int keycode) const;
+		bool is_key_down(unsigned int keycode) const { return (_keys[keycode] & key_held) != 0; }
+		bool is_key_pressed(unsigned int keycode) const { return (_keys[keycode] & key_pressed_in_frame) != 0; }
+		bool is_key_released(unsigned int keycode) const { return (_keys[keycode] & key_released_in_frame) != 0; }
 		bool is_any_key_down() const;
-		bool is_any_key_pressed() const;
-		bool is_any_key_released() const;
-		unsigned int last_key_pressed() const;
-		unsigned int last_key_released() const;
-		bool is_mouse_button_down(unsigned int button) const;
-		bool is_mouse_button_pressed(unsigned int button) const;
-		bool is_mouse_button_released(unsigned int button) const;
-		bool is_any_mouse_button_down() const;
-		bool is_any_mouse_button_pressed() const;
-		bool is_any_mouse_button_released() const;
-		auto mouse_wheel_delta() const { return _mouse_wheel_delta; }
-		auto mouse_movement_delta_x() const { return static_cast<int>(_mouse_position[0] - _last_mouse_position[0]); }
-		auto mouse_movement_delta_y() const { return static_cast<int>(_mouse_position[1] - _last_mouse_position[1]); }
+
+		enum modifier : uint8_t { modifier_ctrl = 1, modifier_shift = 2, modifier_alt = 4 };
+		/// <summary>
+		/// Gets the modifiers that were held when the specified <paramref name="keycode"/> was last pressed. They may have been released again since, even if that happened in the same frame.
+		/// </summary>
+		uint8_t modifiers_at_press(unsigned int keycode) const { return _key_press_modifiers[keycode]; }
+
+		short mouse_wheel_delta() const { return _mouse_wheel_delta; }
 		unsigned int mouse_position_x() const { return _mouse_position[0]; }
 		unsigned int mouse_position_y() const { return _mouse_position[1]; }
 		void max_mouse_position(unsigned int position[2]) const;
 
 		/// <summary>
-		/// Gets the character input as captured by 'WM_CHAR' for the current frame.
+		/// Gets the text that was entered during the current frame, in UTF-16.
 		/// </summary>
 		const std::wstring &text_input() const { return _text_input; }
 
 		/// <summary>
-		/// Set to <see langword="true"/> to prevent mouse input window messages from reaching the application.
+		/// Set to <see langword="true"/> to prevent keyboard input from reaching the application.
 		/// </summary>
-		void block_mouse_input(bool enable);
-		bool is_blocking_mouse_input() const { return _block_mouse; }
-		/// <summary>
-		/// Set to <see langword="true"/> to prevent keyboard input window messages from reaching the application.
-		/// </summary>
-		void block_keyboard_input(bool enable);
+		void block_keyboard_input(bool enable) { _block_keyboard = enable; }
 		bool is_blocking_keyboard_input() const { return _block_keyboard; }
 		/// <summary>
-		/// Set to <see langword="true"/> to prevent 'SetCursorPos' calls from warping the cursor to a new position.
+		/// Set to <see langword="true"/> to prevent the application from moving or confining the cursor.
 		/// </summary>
 		void block_mouse_cursor_warping(bool enable);
-		bool is_blocking_mouse_cursor_warping() const { return _block_cursor_warping; }
 		bool is_mouse_position_valid() const;
 		bool needs_overlay_cursor() const;
 		void set_overlay_cursor(int cursor);
@@ -205,18 +162,14 @@ namespace reshade
 	private:
 		std::recursive_mutex _mutex;
 		window_handle _window;
-		bool _block_mouse = false;
 		bool _block_keyboard = false;
-		bool _block_cursor_warping = false;
 		std::atomic_bool _primary_handler_claimed = false;
 		uint8_t _keys[256] = {};
-		uint8_t _last_keys[256] = {};
-		unsigned int _keys_time[256] = {};
 		short _mouse_wheel_delta = 0;
 		unsigned int _mouse_position[2] = {};
-		unsigned int _last_mouse_position[2] = {};
 		uint64_t _frame_count = 0; // Keep track of frame count to identify windows with a lot of rendering
 		std::wstring _text_input;
+		static constexpr uint8_t key_held = 0x80;
 		static constexpr uint8_t key_pressed_in_frame = 0x10;
 		static constexpr uint8_t key_released_in_frame = 0x20;
 

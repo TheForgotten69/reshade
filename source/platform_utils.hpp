@@ -5,8 +5,6 @@
 
 #pragma once
 
-#include <cstdio>
-#include <ctime>
 #include <filesystem>
 
 #ifndef _WIN32
@@ -44,9 +42,9 @@ namespace reshade::utils
 
 #ifdef __linux__
 	/// <summary>
-	/// Gets the path to the font file that matches the specified font family best.
+	/// Gets the path to a system font that supports the characters of the specified language, or an empty path if the default font does.
 	/// </summary>
-	std::filesystem::path find_system_font(const char *family);
+	std::filesystem::path find_language_font(const std::string &language);
 #endif
 
 	/// <summary>
