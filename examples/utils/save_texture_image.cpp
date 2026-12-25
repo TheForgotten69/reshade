@@ -435,21 +435,10 @@ bool save_texture_image(const resource_desc &desc, const subresource_data &data)
 	if (file_path.empty())
 		return false;
 
-	#if defined(__linux__)
-	try
-	{
-	#endif
-		if (file_path.extension() == L".bmp")
-			return stbi_write_bmp(file_path.u8string().c_str(), desc.texture.width, desc.texture.height, 4, rgba_pixel_data.data()) != 0;
-		else if (file_path.extension() == L".png")
-			return stbi_write_png(file_path.u8string().c_str(), desc.texture.width, desc.texture.height, 4, rgba_pixel_data.data(), desc.texture.width * 4) != 0;
-		else
-			return false;
-	#if defined(__linux__)
-	}
-	catch (...)
-	{
+	if (file_path.extension() == L".bmp")
+		return stbi_write_bmp(file_path.u8string().c_str(), desc.texture.width, desc.texture.height, 4, rgba_pixel_data.data()) != 0;
+	else if (file_path.extension() == L".png")
+		return stbi_write_png(file_path.u8string().c_str(), desc.texture.width, desc.texture.height, 4, rgba_pixel_data.data(), desc.texture.width * 4) != 0;
+	else
 		return false;
-	}
-	#endif
 }

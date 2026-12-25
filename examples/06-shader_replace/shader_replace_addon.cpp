@@ -17,11 +17,11 @@ constexpr uint32_t SPIRV_MAGIC = 0x07230203;
 
 static std::filesystem::path make_shader_file_path(uint32_t shader_hash, const wchar_t *extension)
 {
-	#if defined(__linux__)
+#if defined(__linux__)
 	std::filesystem::path path = reshade_addon_utils::get_storage_directory(RESHADE_ADDON_SHADER_LOAD_DIR, false);
 	if (path.empty())
 		return {};
-	#elif defined(_WIN32)
+#elif defined(_WIN32)
 	// Prepend executable file name to image files
 	wchar_t file_prefix[MAX_PATH] = L"";
 	GetModuleFileNameW(nullptr, file_prefix, ARRAYSIZE(file_prefix));
@@ -29,7 +29,7 @@ static std::filesystem::path make_shader_file_path(uint32_t shader_hash, const w
 	std::filesystem::path path = file_prefix;
 	path = path.parent_path();
 	path /= RESHADE_ADDON_SHADER_LOAD_DIR;
-	#endif
+#endif
 
 	wchar_t hash_string[11];
 	swprintf_s(hash_string, L"0x%08X", shader_hash);
@@ -58,12 +58,8 @@ static bool load_shader_code(device_api device_type, shader_desc &desc, std::vec
 	const std::filesystem::path file_path = make_shader_file_path(shader_hash, extension);
 
 	// Check if a replacement file for this shader hash exists and if so, overwrite the shader code with its contents
-	#if defined(__linux__)
 	std::error_code ec;
-	if (file_path.empty() || !std::filesystem::exists(file_path, ec) || ec)
-	#elif defined(_WIN32)
-	if (!std::filesystem::exists(file_path))
-	#endif
+	if (!std::filesystem::exists(file_path, ec))
 		return false;
 
 	std::ifstream file(file_path, std::ios::binary);

@@ -58,18 +58,8 @@ static void save_shader_code(device_api device_type, const shader_desc &desc)
 	if (file_path.empty())
 		return;
 
-	#if defined(__linux__)
-	try
-	{
-	#endif
-		std::ofstream file(file_path, std::ios::binary);
-		file.write(static_cast<const char *>(desc.code), desc.code_size);
-	#if defined(__linux__)
-	}
-	catch (...)
-	{
-	}
-	#endif
+	std::ofstream file(file_path, std::ios::binary);
+	file.write(static_cast<const char *>(desc.code), desc.code_size);
 }
 
 static bool on_create_pipeline(device *device, pipeline_layout, uint32_t subobject_count, const pipeline_subobject *subobjects)

@@ -17,8 +17,11 @@
 #include <cstdio> // std::snprintf
 #include <cstring> // std::strcmp
 #include <algorithm> // std::find_if, std::remove, std::sort
+#include <utility> // std::exchange
 #if defined(__linux__)
+#include <atomic>
 #include <chrono>
+#include <optional>
 #include <thread>
 #endif
 #if defined(_WIN32)
@@ -49,6 +52,8 @@ static bool s_disable_intz = false;
 static unsigned int s_preserve_depth_buffers = 0;
 #if defined(__linux__)
 static bool s_auto_detect_reversed_depth = true;
+// The number of effect runtimes that are still looking for the depth convention, since there is no need to track pipeline state after that
+static std::atomic<uint32_t> s_reversed_depth_detection_count = 0;
 #endif
 // Set to zero for automatic detection, otherwise will use the clear operation at the specific index within a frame (first = config value, second = actual corresponding index)
 static std::pair<int32_t, uint32_t> s_force_clear_index = { 0, 0 };
@@ -101,29 +106,31 @@ struct depth_stencil_frame_stats
 	std::vector<clear_stats> clears;
 	bool copied_during_frame = false;
 	bool reversed_clear_value = false;
+#if defined(__linux__)
 	uint8_t clear_depth_evidence = depth_detection::none;
 	uint8_t depth_compare_evidence = depth_detection::none;
+#endif
 };
 
+#if defined(__linux__)
+/// <summary>
+/// The depth state of a graphics pipeline, with those values that are not known (yet) left empty.
+/// </summary>
 struct depth_pipeline_state
 {
-	bool depth_enable = false;
-	bool depth_write_mask = false;
-	compare_op depth_func = compare_op::never;
-	bool depth_enable_known = false;
-	bool depth_write_mask_known = false;
-	bool depth_func_known = false;
+	std::optional<bool> depth_enable;
+	std::optional<bool> depth_write_mask;
+	std::optional<compare_op> depth_func;
 };
 
 static uint8_t get_depth_compare_evidence(const depth_pipeline_state &state)
 {
-	if ((state.depth_enable_known && !state.depth_enable) ||
-		(state.depth_write_mask_known && !state.depth_write_mask))
+	if (state.depth_enable == false || state.depth_write_mask == false)
 		return depth_detection::none;
-	if (!state.depth_enable_known || !state.depth_write_mask_known || !state.depth_func_known)
+	if (!state.depth_enable || !state.depth_write_mask || !state.depth_func)
 		return depth_detection::unknown;
 
-	switch (state.depth_func)
+	switch (*state.depth_func)
 	{
 	case compare_op::less:
 	case compare_op::less_equal:
@@ -135,6 +142,7 @@ static uint8_t get_depth_compare_evidence(const depth_pipeline_state &state)
 		return depth_detection::unknown;
 	}
 }
+#endif
 
 struct resource_hash
 {
@@ -150,8 +158,10 @@ struct RESHADE_API_UUID("43319e83-387c-448e-881c-7e68fc2e52c4") state_tracking
 	const bool is_queue;
 	viewport current_viewport = {};
 	resource current_depth_stencil = { 0 };
+#if defined(__linux__)
 	depth_pipeline_state current_depth_state;
 	bool graphics_pipeline_state_touched = false;
+#endif
 	std::unordered_map<resource, depth_stencil_frame_stats, resource_hash> stats_per_used_depth_stencil;
 	draw_stats best_copy_stats;
 	bool first_draw_since_bind = true;
@@ -166,8 +176,10 @@ struct RESHADE_API_UUID("43319e83-387c-448e-881c-7e68fc2e52c4") state_tracking
 	{
 		current_viewport = {};
 		current_depth_stencil = { 0 };
+#if defined(__linux__)
 		current_depth_state = {};
 		graphics_pipeline_state_touched = false;
+#endif
 		stats_per_used_depth_stencil.clear();
 		best_copy_stats = { 0, 0 };
 		first_draw_since_bind = true;
@@ -183,11 +195,13 @@ struct RESHADE_API_UUID("43319e83-387c-448e-881c-7e68fc2e52c4") state_tracking
 	{
 		// Executing a command list in a different command list inherits state
 		current_depth_stencil = source.current_depth_stencil;
+#if defined(__linux__)
 		if (source.graphics_pipeline_state_touched)
 		{
 			current_depth_state = source.current_depth_state;
 			graphics_pipeline_state_touched = true;
 		}
+#endif
 
 		if (source.best_copy_stats > best_copy_stats)
 			best_copy_stats = source.best_copy_stats;
@@ -209,9 +223,11 @@ struct RESHADE_API_UUID("43319e83-387c-448e-881c-7e68fc2e52c4") state_tracking
 			stats.clears.insert(stats.clears.end(), source_stats.clears.begin(), source_stats.clears.end());
 
 			stats.copied_during_frame |= source_stats.copied_during_frame;
-			stats.reversed_clear_value = source_stats.reversed_clear_value;
+			stats.reversed_clear_value |= source_stats.reversed_clear_value;
+#if defined(__linux__)
 			stats.clear_depth_evidence |= source_stats.clear_depth_evidence;
 			stats.depth_compare_evidence |= source_stats.depth_compare_evidence;
+#endif
 		}
 	}
 	void merge(state_tracking &&source)
@@ -248,10 +264,6 @@ struct RESHADE_API_UUID("7c6363c7-f94e-437a-9160-141782c44a98") generic_depth_da
 
 #if defined(__linux__)
 	depth_detection::observation reversed_depth_detection;
-	bool reversed_depth_detection_disabled = false;
-	bool reversed_depth_detection_timeout_logged = false;
-	bool reversed_depth_detection_applied = false;
-	bool reversed_depth_detection_manual_disable_logged = false;
 #endif
 };
 RESHADE_DEFINE_PRIVATE_DATA_TYPE(generic_depth_data,
@@ -300,7 +312,9 @@ struct RESHADE_API_UUID("e006e162-33ac-4b9f-b10f-0e15335c7bdb") generic_depth_de
 	// List of all encountered depth-stencils of the last frame
 	std::unordered_map<resource, depth_stencil_resource, resource_hash> depth_stencil_resources;
 
+#if defined(__linux__)
 	std::unordered_map<uint64_t, depth_pipeline_state> depth_pipeline_states;
+#endif
 
 	// List of depth-stencils that should be tracked throughout each frame and potentially be backed up during clear operations
 	std::vector<depth_stencil_backup> depth_stencil_backups;
@@ -334,10 +348,10 @@ struct RESHADE_API_UUID("e006e162-33ac-4b9f-b10f-0e15335c7bdb") generic_depth_de
 			if (depth_stencil_resources.find(depth_stencil) == depth_stencil_resources.end())
 				return nullptr;
 
-		#if defined(_WIN32)
+#if defined(_WIN32)
 			// Add reference to the resource so that it is not destroyed while it is being copied to the backup texture
 			reinterpret_cast<IUnknown *>(depth_stencil.handle)->AddRef();
-		#endif
+#endif
 		}
 
 		desc.type = resource_type::texture_2d;
@@ -391,10 +405,10 @@ struct RESHADE_API_UUID("e006e162-33ac-4b9f-b10f-0e15335c7bdb") generic_depth_de
 		{
 			reshade::log::message(reshade::log::level::error, "Failed to create backup depth-stencil texture!");
 
-		#if defined(_WIN32)
+#if defined(_WIN32)
 			if (api <= device_api::d3d12)
 				reinterpret_cast<IUnknown *>(depth_stencil.handle)->Release();
-		#endif
+#endif
 
 			return nullptr;
 		}
@@ -419,10 +433,10 @@ struct RESHADE_API_UUID("e006e162-33ac-4b9f-b10f-0e15335c7bdb") generic_depth_de
 		const device_api api = device->get_api();
 		if (api <= device_api::d3d12)
 		{
-		#if defined(_WIN32)
+#if defined(_WIN32)
 			// Release the reference that was added above
 			reinterpret_cast<IUnknown *>(depth_stencil.handle)->Release();
-		#endif
+#endif
 		}
 	}
 };
@@ -631,186 +645,110 @@ static void on_destroy_command_list(command_list *cmd_list)
 	cmd_list->destroy_private_data<state_tracking>();
 }
 
+#if defined(__linux__)
 static void on_init_pipeline(device *device, pipeline_layout, uint32_t subobject_count, const pipeline_subobject *subobjects, pipeline pipeline)
 {
-#if defined(__linux__)
-	if (device->get_api() != device_api::vulkan || pipeline == 0)
+	if (!s_auto_detect_reversed_depth || device->get_api() != device_api::vulkan || pipeline == 0)
 		return;
 
 	depth_pipeline_state state;
-	bool has_depth_stencil_state = false;
-	bool depth_enable_is_dynamic = false;
-	bool depth_write_mask_is_dynamic = false;
-	bool depth_func_is_dynamic = false;
-	bool dynamic_states_are_unknown = false;
 
-	for (uint32_t i = 0; subobjects != nullptr && i < subobject_count; ++i)
+	for (uint32_t i = 0; i < subobject_count; ++i)
 	{
-		const pipeline_subobject &subobject = subobjects[i];
+		if (subobjects[i].type != pipeline_subobject_type::depth_stencil_state || subobjects[i].count == 0)
+			continue;
 
-		switch (subobject.type)
+		const auto &desc = *static_cast<const depth_stencil_desc *>(subobjects[i].data);
+		state = { desc.depth_enable, desc.depth_write_mask, desc.depth_func };
+	}
+
+	// Values that are dynamic are only known once they were set on the command list
+	for (uint32_t i = 0; i < subobject_count; ++i)
+	{
+		if (subobjects[i].type != pipeline_subobject_type::dynamic_pipeline_states)
+			continue;
+
+		for (uint32_t j = 0; j < subobjects[i].count; ++j)
 		{
-		case pipeline_subobject_type::depth_stencil_state:
-			if (subobject.count != 0 && subobject.data != nullptr)
+			switch (static_cast<const dynamic_state *>(subobjects[i].data)[j])
 			{
-				const auto &desc = *static_cast<const depth_stencil_desc *>(subobject.data);
-				state.depth_enable = desc.depth_enable;
-				state.depth_write_mask = desc.depth_write_mask;
-				state.depth_func = desc.depth_func;
-				state.depth_enable_known = true;
-				state.depth_write_mask_known = true;
-				state.depth_func_known = true;
-				has_depth_stencil_state = true;
-			}
-			break;
-		case pipeline_subobject_type::dynamic_pipeline_states:
-			if (subobject.data == nullptr)
-			{
-				dynamic_states_are_unknown = subobject.count != 0;
+			case dynamic_state::depth_enable:
+				state.depth_enable.reset();
+				break;
+			case dynamic_state::depth_write_mask:
+				state.depth_write_mask.reset();
+				break;
+			case dynamic_state::depth_func:
+				state.depth_func.reset();
 				break;
 			}
-
-			for (uint32_t j = 0; j < subobject.count; ++j)
-			{
-				switch (static_cast<const dynamic_state *>(subobject.data)[j])
-				{
-				case dynamic_state::depth_enable:
-					depth_enable_is_dynamic = true;
-					break;
-				case dynamic_state::depth_write_mask:
-					depth_write_mask_is_dynamic = true;
-					break;
-				case dynamic_state::depth_func:
-					depth_func_is_dynamic = true;
-					break;
-				default:
-					break;
-				}
-			}
-			break;
-		default:
-			break;
 		}
 	}
 
-	if (!has_depth_stencil_state)
+	if (generic_depth_device_data *const device_data = device->get_private_data<generic_depth_device_data>())
 	{
-		state.depth_enable_known = false;
-		state.depth_write_mask_known = false;
-		state.depth_func_known = false;
+		const std::unique_lock<std::shared_mutex> lock(s_mutex);
+		device_data->depth_pipeline_states[pipeline.handle] = state;
 	}
-	else
-	{
-		if (dynamic_states_are_unknown || depth_enable_is_dynamic)
-			state.depth_enable_known = false;
-		if (dynamic_states_are_unknown || depth_write_mask_is_dynamic)
-			state.depth_write_mask_known = false;
-		if (dynamic_states_are_unknown || depth_func_is_dynamic)
-			state.depth_func_known = false;
-	}
-
-	generic_depth_device_data *const device_data = device->get_private_data<generic_depth_device_data>();
-	if (device_data == nullptr)
-		return;
-
-	const std::unique_lock<std::shared_mutex> lock(s_mutex);
-	device_data->depth_pipeline_states[pipeline.handle] = state;
-#else
-	(void)device;
-	(void)subobject_count;
-	(void)subobjects;
-	(void)pipeline;
-#endif
 }
 static void on_destroy_pipeline(device *device, pipeline pipeline)
 {
-#if defined(__linux__)
-	if (device->get_api() != device_api::vulkan || pipeline == 0)
+	if (!s_auto_detect_reversed_depth || device->get_api() != device_api::vulkan || pipeline == 0)
 		return;
 
-	generic_depth_device_data *const device_data = device->get_private_data<generic_depth_device_data>();
-	if (device_data == nullptr)
-		return;
-
-	const std::unique_lock<std::shared_mutex> lock(s_mutex);
-	device_data->depth_pipeline_states.erase(pipeline.handle);
-#else
-	(void)device;
-	(void)pipeline;
-#endif
+	if (generic_depth_device_data *const device_data = device->get_private_data<generic_depth_device_data>())
+	{
+		const std::unique_lock<std::shared_mutex> lock(s_mutex);
+		device_data->depth_pipeline_states.erase(pipeline.handle);
+	}
 }
 
 static void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pipeline)
 {
-#if defined(__linux__)
+	if (s_reversed_depth_detection_count == 0 || (stages & pipeline_stage::all_graphics) == 0)
+		return;
+
 	device *const device = cmd_list->get_device();
 	if (device->get_api() != device_api::vulkan)
 		return;
-	if ((pipeline_stage::all_graphics & stages) == 0)
-		return;
 
 	auto &state = *cmd_list->get_private_data<state_tracking>();
-	depth_pipeline_state pipeline_state;
-	if (pipeline != 0)
-	{
-		generic_depth_device_data *const device_data = device->get_private_data<generic_depth_device_data>();
-		if (device_data != nullptr)
-		{
-			const std::shared_lock<std::shared_mutex> lock(s_mutex);
-			if (const auto it = device_data->depth_pipeline_states.find(pipeline.handle);
-				it != device_data->depth_pipeline_states.end())
-				pipeline_state = it->second;
-		}
-	}
-	state.current_depth_state = pipeline_state;
+	state.current_depth_state = {};
 	state.graphics_pipeline_state_touched = true;
-#else
-	(void)cmd_list;
-	(void)pipeline;
-#endif
+
+	if (generic_depth_device_data *const device_data = device->get_private_data<generic_depth_device_data>())
+	{
+		const std::shared_lock<std::shared_mutex> lock(s_mutex);
+		if (const auto it = device_data->depth_pipeline_states.find(pipeline.handle);
+			it != device_data->depth_pipeline_states.end())
+			state.current_depth_state = it->second;
+	}
 }
 static void on_bind_pipeline_states(command_list *cmd_list, uint32_t count, const dynamic_state *states, const uint32_t *values)
 {
-#if defined(__linux__)
-	if (cmd_list->get_device()->get_api() != device_api::vulkan)
+	if (s_reversed_depth_detection_count == 0 || cmd_list->get_device()->get_api() != device_api::vulkan)
 		return;
 
 	auto &state = *cmd_list->get_private_data<state_tracking>();
-	if (count != 0 && (states == nullptr || values == nullptr))
-	{
-		state.current_depth_state = {};
-		state.graphics_pipeline_state_touched = true;
-		return;
-	}
-	if (count != 0)
-		state.graphics_pipeline_state_touched = true;
+	state.graphics_pipeline_state_touched = true;
+
 	for (uint32_t i = 0; i < count; ++i)
 	{
 		switch (states[i])
 		{
 		case dynamic_state::depth_enable:
 			state.current_depth_state.depth_enable = values[i] != 0;
-			state.current_depth_state.depth_enable_known = true;
 			break;
 		case dynamic_state::depth_write_mask:
 			state.current_depth_state.depth_write_mask = values[i] != 0;
-			state.current_depth_state.depth_write_mask_known = true;
 			break;
 		case dynamic_state::depth_func:
 			state.current_depth_state.depth_func = static_cast<compare_op>(values[i]);
-			state.current_depth_state.depth_func_known = true;
-			break;
-		default:
 			break;
 		}
 	}
-#else
-	(void)cmd_list;
-	(void)count;
-	(void)states;
-	(void)values;
-#endif
 }
+#endif
 
 static void on_init_command_queue(command_queue *cmd_queue)
 {
@@ -842,10 +780,22 @@ static void on_destroy_command_queue(command_queue *cmd_queue)
 static void on_init_effect_runtime(effect_runtime *runtime)
 {
 	runtime->create_private_data<generic_depth_data>();
+
+#if defined(__linux__)
+	auto &detection = runtime->get_private_data<generic_depth_data>()->reversed_depth_detection;
+	detection.finished = !s_auto_detect_reversed_depth || runtime->get_device()->get_api() != device_api::vulkan;
+	if (!detection.finished)
+		s_reversed_depth_detection_count++;
+#endif
 }
 static void on_destroy_effect_runtime(effect_runtime *runtime)
 {
 	const auto &data = *runtime->get_private_data<generic_depth_data>();
+
+#if defined(__linux__)
+	if (!data.reversed_depth_detection.finished)
+		s_reversed_depth_detection_count--;
+#endif
 
 	if (data.selected_shader_resource != 0)
 	{
@@ -979,11 +929,11 @@ static void on_destroy_resource(device *device, resource resource)
 
 			// This is bad ... the resource may still be in use by an effect on the GPU and destroying it would crash it
 			// Try to mitigate that somehow by delaying this thread a little to hopefully give the GPU enough time to catch up before the resource memory is deallocated
-		#if defined(_WIN32)
+#if defined(_WIN32)
 			Sleep(500);
-		#elif defined(__linux__)
+#elif defined(__linux__)
 			std::this_thread::sleep_for(std::chrono::milliseconds(500));
-		#endif
+#endif
 		}
 	}
 }
@@ -1011,9 +961,9 @@ static bool on_draw(command_list *cmd_list, uint32_t vertices, uint32_t instance
 	state.first_draw_since_bind = false;
 
 	depth_stencil_frame_stats &stats = state.stats_per_used_depth_stencil[state.current_depth_stencil];
-	#if defined(__linux__)
+#if defined(__linux__)
 	stats.depth_compare_evidence |= get_depth_compare_evidence(state.current_depth_state);
-	#endif
+#endif
 	stats.total.vertices += vertices * instances;
 	stats.total.drawcalls += 1;
 	stats.current.vertices += vertices * instances;
@@ -1044,9 +994,9 @@ static bool on_draw_indirect(command_list *cmd_list, indirect_command type, reso
 		lock.lock();
 
 	depth_stencil_frame_stats &stats = state.stats_per_used_depth_stencil[state.current_depth_stencil];
-	#if defined(__linux__)
+#if defined(__linux__)
 	stats.depth_compare_evidence |= get_depth_compare_evidence(state.current_depth_state);
-	#endif
+#endif
 	stats.total.drawcalls += draw_count;
 	stats.total.drawcalls_indirect += draw_count;
 	stats.current.drawcalls += draw_count;
@@ -1107,22 +1057,16 @@ static bool on_clear_depth_stencil(command_list *cmd_list, resource_view dsv, co
 			if (state.is_queue)
 				lock.lock();
 
-			depth_stencil_frame_stats &stats = state.stats_per_used_depth_stencil[depth_stencil];
-			stats.reversed_clear_value = true;
-			#if defined(__linux__)
-			stats.clear_depth_evidence |= depth_detection::clear_evidence(*depth);
-			#endif
+			state.stats_per_used_depth_stencil[depth_stencil].reversed_clear_value = true;
 		}
-		else
-		{
-			#if defined(__linux__)
-			std::shared_lock<std::shared_mutex> lock(s_mutex, std::defer_lock);
-			if (state.is_queue)
-				lock.lock();
 
-			state.stats_per_used_depth_stencil[depth_stencil].clear_depth_evidence |= depth_detection::clear_evidence(*depth);
-			#endif
-		}
+#if defined(__linux__)
+		std::shared_lock<std::shared_mutex> lock(s_mutex, std::defer_lock);
+		if (state.is_queue)
+			lock.lock();
+
+		state.stats_per_used_depth_stencil[depth_stencil].clear_depth_evidence |= depth_detection::clear_evidence(*depth);
+#endif
 	}
 
 	return false;
@@ -1174,10 +1118,14 @@ static void on_execute_secondary(command_list *cmd_list, command_list *secondary
 	{
 		target_state.current_viewport = source_state.current_viewport;
 
-		const depth_pipeline_state inherited_depth_state = target_state.current_depth_state;
-		target_state.current_depth_state = {};
+#if defined(__linux__)
+		// The depth state used by the draw calls in the secondary command list is not known
+		const depth_pipeline_state inherited_depth_state = std::exchange(target_state.current_depth_state, {});
+#endif
 		on_draw_indirect(cmd_list, indirect_command::draw, { 0 }, 0, 1, 0);
+#if defined(__linux__)
 		target_state.current_depth_state = inherited_depth_state;
+#endif
 	}
 	else
 	{
@@ -1253,68 +1201,33 @@ static void on_present(command_queue *, swapchain *swapchain, const rect *, cons
 }
 
 #if defined(__linux__)
-static constexpr char reversed_depth_definition[] = "RESHADE_DEPTH_INPUT_IS_REVERSED";
-
-static bool has_manual_reversed_depth_definition(effect_runtime *runtime)
+static void observe_reversed_depth(effect_runtime *runtime, generic_depth_data &data, const depth_stencil_resource &depth_stencil_info, uint64_t frame)
 {
-	char value[32];
-	return runtime->get_preprocessor_definition(reversed_depth_definition, value);
-}
-
-static void observe_reversed_depth(effect_runtime *runtime, generic_depth_data &data, device *device,
-	resource selected_depth_stencil, const depth_stencil_resource *selected_depth_stencil_info, uint64_t frame)
-{
-
-	if (!s_auto_detect_reversed_depth || device->get_api() != device_api::vulkan || selected_depth_stencil == 0 || selected_depth_stencil_info == nullptr ||
-		data.reversed_depth_detection_disabled || data.reversed_depth_detection_applied ||
-		(data.reversed_depth_detection.finished && data.reversed_depth_detection_timeout_logged))
-		return;
-	if (selected_depth_stencil_info->last_used_in_frame != frame || selected_depth_stencil_info->last_frame_stats.total.drawcalls == 0)
+	if (data.reversed_depth_detection.finished || depth_stencil_info.last_used_in_frame != frame || depth_stencil_info.last_frame_stats.total.drawcalls == 0)
 		return;
 
-	if (has_manual_reversed_depth_definition(runtime))
+	constexpr char definition[] = "RESHADE_DEPTH_INPUT_IS_REVERSED";
+
+	if (char value[32]; runtime->get_preprocessor_definition(definition, value))
 	{
-		data.reversed_depth_detection_disabled = true;
 		data.reversed_depth_detection.finished = true;
-		if (!data.reversed_depth_detection_manual_disable_logged)
-		{
-			data.reversed_depth_detection_manual_disable_logged = true;
-			reshade::log::message(reshade::log::level::info,
-				"[DEBUG-depth-auto] disabled: a manual RESHADE_DEPTH_INPUT_IS_REVERSED definition already exists.");
-		}
-		return;
+		reshade::log::message(reshade::log::level::info, "Generic Depth does not look for the Vulkan depth convention, since RESHADE_DEPTH_INPUT_IS_REVERSED is already defined.");
 	}
-
-	const uint8_t result = data.reversed_depth_detection.observe(
-		selected_depth_stencil.handle,
-		frame,
-		selected_depth_stencil_info->last_frame_stats.clear_depth_evidence,
-		selected_depth_stencil_info->last_frame_stats.depth_compare_evidence);
-
-	if (result == depth_detection::normal || result == depth_detection::reversed)
+	else if (const uint8_t result = data.reversed_depth_detection.observe(data.selected_depth_stencil.handle, frame, depth_stencil_info.last_frame_stats.clear_depth_evidence, depth_stencil_info.last_frame_stats.depth_compare_evidence);
+		result != depth_detection::none)
 	{
-		if (has_manual_reversed_depth_definition(runtime))
-		{
-			data.reversed_depth_detection_disabled = true;
-			return;
-		}
-
-		const char *const value = result == depth_detection::reversed ? "1" : "0";
-		runtime->set_preprocessor_definition(reversed_depth_definition, value);
-		data.reversed_depth_detection_applied = true;
-		reshade::log::message(reshade::log::level::info,
-			result == depth_detection::reversed ?
-				"Generic Depth automatically selected reversed Vulkan depth convention." :
-				"Generic Depth automatically selected normal Vulkan depth convention.");
+		runtime->set_preprocessor_definition(definition, result == depth_detection::reversed ? "1" : "0");
+		reshade::log::message(reshade::log::level::info, result == depth_detection::reversed ?
+			"Generic Depth automatically selected reversed Vulkan depth convention." :
+			"Generic Depth automatically selected normal Vulkan depth convention.");
 	}
-
-	if (data.reversed_depth_detection.finished && !data.reversed_depth_detection_applied &&
-		!data.reversed_depth_detection_timeout_logged)
+	else if (data.reversed_depth_detection.finished)
 	{
-		data.reversed_depth_detection_timeout_logged = true;
-		reshade::log::message(reshade::log::level::warning,
-			"Generic Depth could not determine the Vulkan depth convention within its observation budget; leaving the setting unchanged.");
+		reshade::log::message(reshade::log::level::warning, "Generic Depth could not determine the Vulkan depth convention within its observation budget; leaving the setting unchanged.");
 	}
+
+	if (data.reversed_depth_detection.finished)
+		s_reversed_depth_detection_count--;
 }
 #endif
 
@@ -1375,11 +1288,6 @@ static void on_begin_render_effects(effect_runtime *runtime, command_list *cmd_l
 	}
 
 	const resource_view prev_shader_resource = data.selected_shader_resource;
-#if defined(BUILTIN_ADDON)
-	const bool depth_in_use = static_cast<reshade::runtime *>(runtime)->is_texture_semantic_in_use("DEPTH");
-#else
-	const bool depth_in_use = true;
-#endif
 
 	if (selected_depth_stencil != 0) do
 	{
@@ -1456,8 +1364,10 @@ static void on_begin_render_effects(effect_runtime *runtime, command_list *cmd_l
 
 			// Copy to backup texture unless already copied during the current frame
 			if (!selected_depth_stencil_info->last_frame_stats.copied_during_frame &&
-				depth_in_use &&
 				(selected_depth_stencil_info->desc.usage & (resource_usage::copy_source | resource_usage::resolve_source)) != 0 &&
+#if defined(BUILTIN_ADDON)
+				static_cast<reshade::runtime *>(runtime)->is_texture_semantic_in_use("DEPTH") &&
+#endif
 				(s_preserve_depth_buffers != 2 || !(api == device_api::d3d12 || api == device_api::vulkan)))
 			{
 				// Ensure barriers are not created with 'D3D12_RESOURCE_STATE_[...]_SHADER_RESOURCE' when resource has 'D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE' flag set
@@ -1523,9 +1433,7 @@ static void on_begin_render_effects(effect_runtime *runtime, command_list *cmd_l
 
 #if defined(__linux__)
 	if (data.selected_depth_stencil != 0 && data.selected_shader_resource != 0 && data.selected_depth_stencil == selected_depth_stencil)
-	{
-		observe_reversed_depth(runtime, data, device, data.selected_depth_stencil, selected_depth_stencil_info, frame_index);
-	}
+		observe_reversed_depth(runtime, data, *selected_depth_stencil_info, frame_index);
 #endif
 
 	if (prev_shader_resource != data.selected_shader_resource)

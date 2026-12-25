@@ -41,13 +41,12 @@ const imgui_function_table_18971 g_imgui_function_table_18971 = init_imgui_funct
 const imgui_function_table_18600 g_imgui_function_table_18600 = init_imgui_function_table_18600();
 #endif
 
-#if defined(_WIN32)
-#define RESHADE_IMGUI_API __declspec(dllexport)
-#elif defined(__linux__)
-#define RESHADE_IMGUI_API __attribute__((visibility("default")))
+#ifdef _WIN32
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
 #endif
-
-extern "C" RESHADE_IMGUI_API const void *ReShadeGetImGuiFunctionTable(uint32_t version)
+const void *ReShadeGetImGuiFunctionTable(uint32_t version)
 {
 	switch (version)
 	{
@@ -78,7 +77,5 @@ extern "C" RESHADE_IMGUI_API const void *ReShadeGetImGuiFunctionTable(uint32_t v
 		return nullptr;
 	}
 }
-
-#undef RESHADE_IMGUI_API
 
 #endif

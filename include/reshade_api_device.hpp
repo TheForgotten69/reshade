@@ -9,11 +9,9 @@
 #include <array>
 
 #ifdef _WIN32
-#define RESHADE_API_NOVTABLE __declspec(novtable)
 #define RESHADE_API_UUID(value) __declspec(uuid(value))
 #define RESHADE_DEFINE_PRIVATE_DATA_TYPE(type, ...)
 #elif defined(__linux__)
-#define RESHADE_API_NOVTABLE
 #define RESHADE_API_UUID(value)
 #define RESHADE_DEFINE_PRIVATE_DATA_TYPE(type, ...) \
 	template <> struct reshade::api::detail::type_guid<type> \

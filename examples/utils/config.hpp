@@ -6,39 +6,26 @@
 #if defined(__linux__)
 #include "linux/paths.hpp"
 #include <cstdio>
+#define RESHADE_ADDON_DIR(name) "./" name
+#else
+#define RESHADE_ADDON_DIR(name) ".\\" name
 #endif
 
 // The subdirectory to save shader binaries to
-#if defined(__linux__)
-#define RESHADE_ADDON_SHADER_SAVE_DIR "./shaderdump"
-#else
-#define RESHADE_ADDON_SHADER_SAVE_DIR ".\\shaderdump"
-#endif
+#define RESHADE_ADDON_SHADER_SAVE_DIR RESHADE_ADDON_DIR("shaderdump")
 
 // The subdirectory to load shader binaries from
-#if defined(__linux__)
-#define RESHADE_ADDON_SHADER_LOAD_DIR "./shaderreplace"
-#else
-#define RESHADE_ADDON_SHADER_LOAD_DIR ".\\shaderreplace"
-#endif
+#define RESHADE_ADDON_SHADER_LOAD_DIR RESHADE_ADDON_DIR("shaderreplace")
 
 // The subdirectory to save textures to
-#if defined(__linux__)
-#define RESHADE_ADDON_TEXTURE_SAVE_DIR "./texdump"
-#else
-#define RESHADE_ADDON_TEXTURE_SAVE_DIR ".\\texdump"
-#endif
+#define RESHADE_ADDON_TEXTURE_SAVE_DIR RESHADE_ADDON_DIR("texdump")
 #define RESHADE_ADDON_TEXTURE_SAVE_FORMAT ".png"
 #define RESHADE_ADDON_TEXTURE_SAVE_HASH_TEXMOD 1
 // Skip any textures that were already dumped this session, to reduce lag at the cost of increased memory usage
 #define RESHADE_ADDON_TEXTURE_SAVE_ENABLE_HASH_SET 1
 
 // The subdirectory to load textures from
-#if defined(__linux__)
-#define RESHADE_ADDON_TEXTURE_LOAD_DIR "./texreplace"
-#else
-#define RESHADE_ADDON_TEXTURE_LOAD_DIR ".\\texreplace"
-#endif
+#define RESHADE_ADDON_TEXTURE_LOAD_DIR RESHADE_ADDON_DIR("texreplace")
 #define RESHADE_ADDON_TEXTURE_LOAD_FORMAT ".png"
 #define RESHADE_ADDON_TEXTURE_LOAD_HASH_TEXMOD 1
 
@@ -58,23 +45,17 @@ namespace reshade_addon_utils
 		return ec ? std::filesystem::path() : directory;
 	}
 
-	inline std::filesystem::path make_dump_path(const char *subdirectory, uint32_t hash, const wchar_t *extension) noexcept
+	inline std::filesystem::path make_dump_path(const char *subdirectory, uint32_t hash, const wchar_t *extension)
 	{
-		try
-		{
-			std::filesystem::path path = get_storage_directory(subdirectory, true);
-			if (path.empty())
-				return {};
-			char name[11];
-			std::snprintf(name, sizeof(name), "0x%08X", hash);
-			path /= name;
-			path += extension;
-			return path;
-		}
-		catch (...)
-		{
+		std::filesystem::path path = get_storage_directory(subdirectory, true);
+		if (path.empty())
 			return {};
-		}
+
+		char name[11];
+		std::snprintf(name, sizeof(name), "0x%08X", hash);
+		path /= name;
+		path += extension;
+		return path;
 	}
 }
 #endif
