@@ -466,10 +466,11 @@ void reshade::wayland_input::log_pointer_changes()
 bool reshade::wayland_input::accepts_focus(wl_surface *focused_surface, const char *device) const
 {
 	const bool exact_match = focused_surface == _surface;
-	const bool wine_match = !exact_match && _wine_host && count_windows_on_display(_display) == 1;
+	// Toolkits like Qt keep keyboard focus on the parent of the surface they render to
+	const bool single_surface_match = !exact_match && (_wine_host || std::strcmp(device, "keyboard") == 0) && count_windows_on_display(_display) == 1;
 
-	log::message(log::level::info, "Wayland %s enter: focused_surface=%p vulkan_surface=%p exact_match=%d%s.", device, focused_surface, _surface, exact_match, wine_match ? " fallback=wine-single-surface" : "");
-	return exact_match || wine_match;
+	log::message(log::level::info, "Wayland %s enter: focused_surface=%p vulkan_surface=%p exact_match=%d%s.", device, focused_surface, _surface, exact_match, single_surface_match ? " fallback=single-surface" : "");
+	return exact_match || single_surface_match;
 }
 
 void reshade::wayland_input::refresh_keyboard_focus()
