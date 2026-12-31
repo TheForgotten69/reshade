@@ -14,18 +14,18 @@
 extern lockfree_linear_map<void *, vulkan_instance, 16> g_vulkan_instances;
 extern lockfree_linear_map<void *, reshade::vulkan::device_impl *, 8> g_vulkan_devices;
 
-#define RESHADE_VULKAN_HOOK_PROC(name) \
-	if (0 == std::strcmp(name_without_prefix, #name)) \
-		return reinterpret_cast<PFN_vkVoidFunction>(vk##name)
-#define RESHADE_VULKAN_HOOK_PROC_OPTIONAL(name, suffix) \
-	if (0 == std::strcmp(name_without_prefix, #name #suffix) && g_vulkan_devices.at(dispatch_key_from_handle(device))->_dispatch_table.name != nullptr) \
-		return reinterpret_cast<PFN_vkVoidFunction>(vk##name);
-
 PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *pName)
 {
 	if (pName == nullptr || pName[0] != 'v' || pName[1] != 'k')
 		return nullptr;
 	const char *name_without_prefix = pName + 2;
+
+#define RESHADE_VULKAN_HOOK_PROC(name) \
+	if (0 == std::strcmp(name_without_prefix, #name)) \
+		return reinterpret_cast<PFN_vkVoidFunction>(vk##name)
+#define RESHADE_VULKAN_HOOK_PROC_OPTIONAL(name, suffix) \
+	if (0 == std::strcmp(name_without_prefix, #name #suffix) && g_vulkan_devices.at(dispatch_key_from_handle(device))->_dispatch_table.name != nullptr) \
+		return reinterpret_cast<PFN_vkVoidFunction>(vk##name)
 
 	// The Vulkan loader gets the 'vkDestroyDevice' function from the device dispatch table
 	RESHADE_VULKAN_HOOK_PROC(DestroyDevice);
@@ -33,6 +33,13 @@ PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *p
 #if VK_VERSION_1_0
 #if RESHADE_ADDON
 	RESHADE_VULKAN_HOOK_PROC(QueueSubmit);
+	RESHADE_VULKAN_HOOK_PROC(MapMemory);
+	RESHADE_VULKAN_HOOK_PROC(UnmapMemory);
+	RESHADE_VULKAN_HOOK_PROC(FreeMemory);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(MapMemory2, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(MapMemory2, KHR);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(UnmapMemory2, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(UnmapMemory2, KHR);
 	RESHADE_VULKAN_HOOK_PROC(BindBufferMemory);
 	RESHADE_VULKAN_HOOK_PROC(BindImageMemory);
 	RESHADE_VULKAN_HOOK_PROC(CreateQueryPool);
@@ -91,8 +98,35 @@ PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *p
 #if RESHADE_ADDON
 	RESHADE_VULKAN_HOOK_PROC(CmdSetViewport);
 	RESHADE_VULKAN_HOOK_PROC(CmdSetScissor);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetViewportWithCount, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetViewportWithCount, EXT);
 #endif
 #if RESHADE_ADDON >= 2
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdPushDescriptorSet2, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdPushDescriptorSet2, KHR);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdBindDescriptorSets2, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdBindDescriptorSets2, KHR);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthTestEnable, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthTestEnable, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetScissorWithCount, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetScissorWithCount, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetCullMode, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetCullMode, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetFrontFace, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetFrontFace, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthBiasEnable, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthBiasEnable, EXT);
+	RESHADE_VULKAN_HOOK_PROC(CmdSetDepthBounds);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthBoundsTestEnable, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthBoundsTestEnable, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetStencilTestEnable, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetStencilTestEnable, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetStencilOp, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetStencilOp, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthWriteEnable, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthWriteEnable, EXT);
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthCompareOp, );
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdSetDepthCompareOp, EXT);
 	RESHADE_VULKAN_HOOK_PROC(CmdSetDepthBias);
 	RESHADE_VULKAN_HOOK_PROC(CmdSetBlendConstants);
 	RESHADE_VULKAN_HOOK_PROC(CmdSetStencilCompareMask);
@@ -193,16 +227,19 @@ PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *p
 #endif
 #endif
 
-#if VK_KHR_swapchain
 	RESHADE_VULKAN_HOOK_PROC(CreateSwapchainKHR);
 	RESHADE_VULKAN_HOOK_PROC(DestroySwapchainKHR);
+	RESHADE_VULKAN_HOOK_PROC(GetSwapchainImagesKHR);
 	RESHADE_VULKAN_HOOK_PROC(QueuePresentKHR);
-#endif
 
 #if RESHADE_ADDON
 #if VK_KHR_dynamic_rendering
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdBeginRendering, KHR);
 	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdEndRendering, KHR);
+#endif
+
+#if VK_KHR_maintenance10
+	RESHADE_VULKAN_HOOK_PROC_OPTIONAL(CmdEndRendering2KHR, );
 #endif
 #endif
 
@@ -336,6 +373,7 @@ PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const c
 	RESHADE_VULKAN_HOOK_PROC(DestroyInstance);
 	RESHADE_VULKAN_HOOK_PROC(CreateDevice);
 	RESHADE_VULKAN_HOOK_PROC(DestroyDevice);
+	RESHADE_VULKAN_HOOK_PROC(EnumerateDeviceExtensionProperties);
 #endif
 
 #if VK_VERSION_1_3
@@ -345,10 +383,16 @@ PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const c
 #if VK_KHR_win32_surface
 	RESHADE_VULKAN_HOOK_PROC(CreateWin32SurfaceKHR);
 #endif
-
-#if VK_KHR_surface
-	RESHADE_VULKAN_HOOK_PROC(DestroySurfaceKHR);
+#if VK_KHR_wayland_surface
+	RESHADE_VULKAN_HOOK_PROC(CreateWaylandSurfaceKHR);
 #endif
+#if VK_KHR_xcb_surface
+	RESHADE_VULKAN_HOOK_PROC(CreateXcbSurfaceKHR);
+#endif
+#if VK_KHR_xlib_surface
+	RESHADE_VULKAN_HOOK_PROC(CreateXlibSurfaceKHR);
+#endif
+	RESHADE_VULKAN_HOOK_PROC(DestroySurfaceKHR);
 
 #if VK_EXT_tooling_info
 	RESHADE_VULKAN_HOOK_PROC(GetPhysicalDeviceToolPropertiesEXT);
@@ -384,7 +428,11 @@ struct VkNegotiateLayerInterface
 	PFN_vkGetInstanceProcAddr pfnGetPhysicalDeviceProcAddr;
 };
 
-extern "C" VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pVersionStruct)
+extern "C"
+#ifdef __GNUC__
+__attribute__((visibility("default")))
+#endif
+VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pVersionStruct)
 {
 	if (pVersionStruct == nullptr ||
 		pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT)

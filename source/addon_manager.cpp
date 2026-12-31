@@ -10,7 +10,11 @@
 #include "dll_log.hpp"
 #include "ini_file.hpp"
 #include <algorithm> // std::find, std::find_if, std::remove, std::remove_if
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include "linux/addon_loader.hpp"
+#endif
 
 extern void register_addon_depth();
 extern void register_addon_effect_runtime_sync();
@@ -108,6 +112,7 @@ static const char *addon_event_to_string(reshade::addon_event ev)
 	case addon_event::reset_command_list: return "reset_command_list";
 	case addon_event::close_command_list: return "close_command_list";
 	case addon_event::execute_command_list: return "execute_command_list";
+	case addon_event::finish_execute_command_list: return "finish_execute_command_list";
 	case addon_event::execute_secondary_command_list: return "execute_secondary_command_list";
 	case addon_event::present: return "present";
 	case addon_event::finish_present: return "finish_present";
@@ -190,8 +195,7 @@ void reshade::load_addons()
 #endif
 
 	// Initialize any add-ons that were registered externally
-	const std::vector<addon_info> loaded_info_copy = addon_loaded_info;
-	for (const addon_info &info : loaded_info_copy)
+	for (const addon_info &info : std::vector<addon_info>(addon_loaded_info))
 	{
 		if (info.handle == nullptr || info.handle == g_module_handle)
 			continue; // Skip disabled and built-in add-ons
@@ -211,12 +215,19 @@ void reshade::load_addons()
 	}
 
 	// Get directory from where to load add-ons from
+#ifdef __linux__
+	std::filesystem::path installed_addon_path;
+#endif
 	std::filesystem::path addon_search_path = g_reshade_base_path;
 	if (config.get("ADDON", "AddonPath", addon_search_path))
 		addon_search_path = g_reshade_base_path / addon_search_path;
+#ifdef __linux__
+	else
+		addon_search_path = get_default_addon_search_path(), installed_addon_path = get_installed_addon_path();
+#endif
 
 	log::message(log::level::info, "Searching for add-ons (*.addon"
-#ifndef _WIN64
+#if INTPTR_MAX == INT32_MAX
 		", *.addon32"
 #else
 		", *.addon64"
@@ -224,10 +235,16 @@ void reshade::load_addons()
 		") in '%s' ...", addon_search_path.u8string().c_str());
 
 	std::error_code ec;
+#ifdef __linux__
+	if (!installed_addon_path.empty())
+		log::message(log::level::info, "Also searching for installed add-ons in '%s' ...", installed_addon_path.u8string().c_str());
+	for (std::filesystem::path path : utils::find_addon_files(addon_search_path, installed_addon_path))
+#else
 	for (std::filesystem::path path : std::filesystem::directory_iterator(addon_search_path, std::filesystem::directory_options::skip_permission_denied, ec))
+#endif
 	{
 		if (path.extension() != L".addon" &&
-#ifndef _WIN64
+#if INTPTR_MAX == INT32_MAX
 			path.extension() != L".addon32")
 #else
 			path.extension() != L".addon64")
@@ -248,6 +265,20 @@ void reshade::load_addons()
 			assert(it->external);
 			continue;
 		}
+
+#ifdef __linux__
+		if (is_windows_module(path))
+		{
+			addon_info &info = addon_loaded_info.emplace_back();
+			info.name = path.stem().u8string();
+			info.file = path.filename().u8string();
+			info.external = false;
+			info.error = "Windows add-ons are incompatible with native Linux.";
+			addon_all_loaded = false;
+			log::message(log::level::warning, "Skipped Windows add-on '%s': it cannot run in a native Linux process.", path.u8string().c_str());
+			continue;
+		}
+#endif
 
 		// Avoid loading library altogether when it is found in the disabled add-on list
 		if (addon_info info;
@@ -270,25 +301,38 @@ void reshade::load_addons()
 		log::message(log::level::info, "Loading add-on from '%s' ...", path.u8string().c_str());
 
 		// Use 'LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR' to temporarily add add-on search path to the list of directories 'LoadLibraryEx' will use to resolve DLL dependencies
+#ifdef _WIN32
 		const HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#else
+		const HMODULE module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
 		if (module == nullptr)
 		{
+#ifdef _WIN32
 			const DWORD error_code = GetLastError();
 
 			if (error_code == ERROR_DLL_INIT_FAILED && !addon_loaded_info.empty() && path.filename().u8string() == addon_loaded_info.back().file)
 			{
 				// Avoid logging an error if loading failed because the add-on is disabled
-				assert(addon_loaded_info.back().handle == nullptr);
-
 				addon_loaded_info.back().external = false;
 
 				log::message(log::level::warning, "> Add-on failed to initialize or is disabled. Skipped.");
+
+				if (addon_loaded_info.back().handle != nullptr)
+				{
+					ReShadeUnregisterAddon(addon_loaded_info.back().handle);
+					addon_all_loaded = false;
+				}
 			}
 			else
 			{
 				addon_all_loaded = false;
 				log::message(log::level::error, "Failed to load add-on from '%s' with error code %lu!", path.u8string().c_str(), error_code);
 			}
+#else
+			addon_all_loaded = false;
+			log::message(log::level::error, "Failed to load add-on from '%s': %s", path.u8string().c_str(), dlerror());
+#endif
 			continue;
 		}
 
@@ -298,11 +342,15 @@ void reshade::load_addons()
 		{
 			if (!addon_loaded_info.empty() && path.filename().u8string() == addon_loaded_info.back().file)
 			{
-				assert(addon_loaded_info.back().handle == nullptr);
-
 				addon_loaded_info.back().external = false;
 
 				log::message(log::level::warning, "> Add-on failed to initialize or is disabled. Skipped.");
+
+				if (addon_loaded_info.back().handle != nullptr)
+				{
+					ReShadeUnregisterAddon(addon_loaded_info.back().handle);
+					addon_all_loaded = false;
+				}
 			}
 			else
 			{
@@ -341,15 +389,14 @@ void reshade::unload_addons()
 	// There are no add-ons to unload ...
 #else
 	// Create copy of add-on list before unloading, since add-ons call 'ReShadeUnregisterAddon' during 'FreeLibrary', which modifies the list
-	const std::vector<addon_info> loaded_info_copy = addon_loaded_info;
-	for (const addon_info &info : loaded_info_copy)
+	for (const addon_info &info : std::vector<addon_info>(addon_loaded_info))
 	{
 		if (info.handle == nullptr || info.handle == g_module_handle)
 			continue; // Skip disabled and built-in add-ons
 
 		log::message(log::level::info, "Unloading add-on \"%s\" ...", info.name.c_str());
 
-		const auto module = static_cast<HMODULE>(info.handle);
+		auto module = static_cast<HMODULE>(info.handle);
 
 		// Call optional unloading entry point
 		const auto uninit_func = reinterpret_cast<void(*)(HMODULE addon_module, HMODULE reshade_module)>(GetProcAddress(module, "AddonUninit"));
@@ -359,6 +406,7 @@ void reshade::unload_addons()
 		if (info.external)
 			continue;
 
+#ifdef _WIN32
 		if (!FreeLibrary(module))
 			log::message(log::level::warning, "Failed to unload '%s' with error code %lu!", info.file.c_str(), GetLastError());
 
@@ -366,9 +414,24 @@ void reshade::unload_addons()
 		{
 			log::message(log::level::warning, "Add-on \"%s\" was not unregistered!", registered_info->name.c_str());
 
-			// Make add-on external at this point, so that it is not removed, since a consecutive load must be able to find it
-			registered_info->external = true;
+			if (HMODULE loaded_module;
+				GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(module), &loaded_module))
+			{
+				assert(module == loaded_module);
+
+				// Make add-on external at this point, so that it is not removed, since a consecutive load must be able to find it
+				registered_info->external = true;
+			}
+			else
+			{
+				// Module is gone, so remove the entry and its callbacks
+				ReShadeUnregisterAddon(module);
+			}
 		}
+#else
+		if (!FreeLibrary(module))
+			log::message(log::level::warning, "Failed to unload '%s': %s", info.file.c_str(), dlerror());
+#endif
 	}
 #endif
 
@@ -407,8 +470,12 @@ reshade::addon_info *reshade::find_addon(const void *address)
 		return nullptr;
 
 	HMODULE module = nullptr;
+#ifdef _WIN32
 	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(address), &module))
-		return nullptr;
+#else
+	if ((module = get_module_handle(address)) == nullptr)
+#endif
+		module = static_cast<HMODULE>(const_cast<void *>(address)); // In case the module was unloaded already, but the address is still a previous handle
 
 	assert(module != nullptr);
 
@@ -444,6 +511,7 @@ bool ReShadeRegisterAddon(void *module, uint32_t api_version)
 	info.handle = module;
 	info.api_version = api_version;
 
+#ifdef _WIN32
 	DWORD version_dummy, version_size = GetFileVersionInfoSizeW(path.c_str(), &version_dummy);
 	std::vector<uint8_t> version_data(version_size);
 	if (GetFileVersionInfoW(path.c_str(), version_dummy, version_size, version_data.data()))
@@ -479,17 +547,18 @@ bool ReShadeRegisterAddon(void *module, uint32_t api_version)
 			};
 		}
 	}
+#endif
 
-	if (const char *const *name = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "NAME")))
-		info.name = *name;
-	if (const char *const *author = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "AUTHOR")))
-		info.author = *author;
-	if (const char *const *description = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "DESCRIPTION")))
-		info.description = *description;
-	if (const char *const *website_url = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "WEBSITE")))
-		info.website_url = *website_url;
-	if (const char *const *issues_url = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "ISSUES")))
-		info.issues_url = *issues_url;
+	if (const char *const *value = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "NAME")))
+		info.name = *value;
+	if (const char *const *value = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "AUTHOR")))
+		info.author = *value;
+	if (const char *const *value = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "DESCRIPTION")))
+		info.description = *value;
+	if (const char *const *value = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "WEBSITE")))
+		info.website_url = *value;
+	if (const char *const *value = reinterpret_cast<const char *const *>(GetProcAddress(static_cast<HMODULE>(module), "ISSUES")))
+		info.issues_url = *value;
 
 	if (std::find_if(reshade::addon_loaded_info.cbegin(), reshade::addon_loaded_info.cend(),
 			[&info](const reshade::addon_info &existing_info) {
@@ -532,19 +601,17 @@ void ReShadeUnregisterAddon(void *module)
 		return;
 
 	// Unregister all event callbacks registered by this add-on
-	while (!info->event_callbacks.empty())
-	{
-		const auto &last_event_callback = info->event_callbacks.back();
-		ReShadeUnregisterEvent(static_cast<reshade::addon_event>(last_event_callback.first), last_event_callback.second);
-	}
+	// Pass the add-on handle explicitly, since callbacks may not be located in the add-on module (if they were registered with 'ReShadeRegisterEventForAddon')
+	// Iterate over a copy, so that this cannot loop indefinitely if an entry is not removed for some reason
+	for (const std::pair<uint32_t, void *> event_callback : std::vector<std::pair<uint32_t, void *>>(info->event_callbacks))
+		ReShadeUnregisterEventForAddon(info->handle, static_cast<reshade::addon_event>(event_callback.first), event_callback.second);
+	info->event_callbacks.clear();
 
 #if RESHADE_GUI
 	// Unregister all overlay callbacks associated with this add-on
-	while (!info->overlay_callbacks.empty())
-	{
-		const auto &last_overlay_callback = info->overlay_callbacks.back();
-		ReShadeUnregisterOverlay(last_overlay_callback.title.c_str(), last_overlay_callback.callback);
-	}
+	for (const reshade::addon_info::overlay_callback overlay_callback : std::vector<reshade::addon_info::overlay_callback>(info->overlay_callbacks))
+		ReShadeUnregisterOverlayForAddon(info->handle, overlay_callback.title.c_str(), overlay_callback.callback);
+	info->overlay_callbacks.clear();
 #endif
 
 	reshade::log::message(reshade::log::level::info, "Unregistered add-on \"%s\".", info->name.c_str());

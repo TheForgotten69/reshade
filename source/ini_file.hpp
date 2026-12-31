@@ -320,7 +320,7 @@ namespace reshade
 		const std::filesystem::path _path;
 		std::unordered_map<std::string, section_type> _sections;
 		bool _modified = false;
-		std::filesystem::file_time_type _modified_at;
+		std::filesystem::file_time_type _modified_at = std::filesystem::file_time_type::min();
 	};
 
 	/// <summary>

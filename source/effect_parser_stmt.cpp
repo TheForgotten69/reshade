@@ -24,10 +24,20 @@ private:
 	LEAVE_TYPE leave_lambda;
 };
 
-bool reshadefx::parser::parse(std::string source, codegen *backend)
+reshadefx::parser::parser()
 {
+}
+reshadefx::parser::~parser()
+{
+	delete _codegen;
+}
+
+bool reshadefx::parser::parse(std::string source)
+{
+	if (!_codegen)
+		return false;
+
 	_lexer = new lexer(std::move(source));
-	_codegen = backend;
 
 	consume();
 
@@ -49,10 +59,11 @@ bool reshadefx::parser::parse(std::string source, codegen *backend)
 	}
 
 	delete _lexer;
+	_lexer = nullptr;
 
 	if (parse_success)
 	{
-		backend->optimize_bindings();
+		_codegen->optimize_bindings();
 
 		assert(_loop_break_target_stack.empty() && _loop_continue_target_stack.empty());
 	}
@@ -74,6 +85,10 @@ bool reshadefx::parser::parse_top(bool &parse_success)
 
 		if (!expect(')'))
 			return false;
+
+		// The pragma is a top-level statement of its own, so return here instead of trying to parse a declaration right after it (which would fail if another pragma follows)
+		parse_success = true;
+		return true;
 	}
 
 	if (accept(tokenid::namespace_))
@@ -355,7 +370,8 @@ bool reshadefx::parser::parse_statement(bool scoped)
 			const codegen::id condition_value = _codegen->emit_load(condition_exp);
 			const codegen::id condition_block = _codegen->leave_block_and_branch_conditional(condition_value, true_block, false_block);
 
-			{ // Then block of the if statement
+			// Then block of the if statement
+			{
 				_codegen->enter_block(true_block);
 
 				if (!parse_statement(true))
@@ -363,7 +379,8 @@ bool reshadefx::parser::parse_statement(bool scoped)
 
 				true_block = _codegen->leave_block_and_branch(merge_block);
 			}
-			{ // Else block of the if statement
+			// Else block of the if statement
+			{
 				_codegen->enter_block(false_block);
 
 				if (accept(tokenid::else_) && !parse_statement(true))
@@ -417,6 +434,14 @@ bool reshadefx::parser::parse_statement(bool scoped)
 			codegen::id current_label = _codegen->create_block();
 			std::vector<codegen::id> case_literal_and_labels, case_blocks;
 			size_t last_case_label_index = 0;
+
+			// The switch statement body has to start with a label (unless it is empty)
+			if (!peek(tokenid::case_) && !peek(tokenid::default_) && !peek('}'))
+			{
+				error(_token_next.location, 3000, "syntax error: unexpected '" + token::id_to_name(_token_next.id) + '\'');
+				consume_until('}');
+				return false;
+			}
 
 			// Enter first switch statement body block
 			_codegen->enter_block(current_label);
@@ -488,15 +513,17 @@ bool reshadefx::parser::parse_statement(bool scoped)
 				// Handle fall-through case and end of switch statement
 				if (peek(tokenid::case_) || peek(tokenid::default_) || end_of_switch)
 				{
-					if (_codegen->is_in_block()) // Disallow fall-through for now
+					// Disallow fall-through for now (except for labels without statements at the end of the switch statement, which implicitly break, and empty switch statements)
+					if (_codegen->is_in_block() && _token != tokenid::colon && (!case_literal_and_labels.empty() || default_label != merge_block))
 					{
 						parse_success = false;
-						error(_token_next.location, 3533, "non-empty case statements must have break or return");
+						error(_token.location, 3533, "non-empty case statements must have break or return");
 					}
 
 					const codegen::id next_label = end_of_switch ? merge_block : _codegen->create_block();
 					// This is different from 'current_label', since there may have been branching logic inside the case, which would have changed the active block
-					const codegen::id current_block = _codegen->leave_block_and_branch(next_label);
+					// Labels without statements at the end of the switch statement implicitly break (which is made explicit here, so that code generation does not produce an empty case)
+					const codegen::id current_block = _codegen->leave_block_and_branch(next_label, _token == tokenid::colon ? 1 : 0);
 
 					if (0 == default_block)
 						default_block = current_block;
@@ -571,13 +598,15 @@ bool reshadefx::parser::parse_statement(bool scoped)
 			// End current block by branching to the next label
 			const codegen::id prev_block = _codegen->leave_block_and_branch(header_label);
 
-			{ // Begin loop block (this header is used for explicit structured control flow)
+			// Begin loop block (this header is used for explicit structured control flow)
+			{
 				_codegen->enter_block(header_label);
 
 				_codegen->leave_block_and_branch(condition_block);
 			}
 
-			{ // Parse condition block
+			// Parse condition block
+			{
 				_codegen->enter_block(condition_block);
 
 				if (!peek(';'))
@@ -607,7 +636,8 @@ bool reshadefx::parser::parse_statement(bool scoped)
 					return false;
 			}
 
-			{ // Parse loop continue block into separate block so it can be appended to the end down the line
+			// Parse loop continue block into separate block so it can be appended to the end down the line
+			{
 				_codegen->enter_block(continue_label);
 
 				if (!peek(')'))
@@ -624,7 +654,8 @@ bool reshadefx::parser::parse_statement(bool scoped)
 				_codegen->leave_block_and_branch(header_label);
 			}
 
-			{ // Parse loop body block
+			// Parse loop body block
+			{
 				_codegen->enter_block(loop_block);
 
 				_loop_break_target_stack.push_back(merge_block);
@@ -666,13 +697,15 @@ bool reshadefx::parser::parse_statement(bool scoped)
 			// End current block by branching to the next label
 			const codegen::id prev_block = _codegen->leave_block_and_branch(header_label);
 
-			{ // Begin loop block
+			// Begin loop block
+			{
 				_codegen->enter_block(header_label);
 
 				_codegen->leave_block_and_branch(condition_block);
 			}
 
-			{ // Parse condition block
+			// Parse condition block
+			{
 				_codegen->enter_block(condition_block);
 
 				expression condition_exp;
@@ -692,7 +725,8 @@ bool reshadefx::parser::parse_statement(bool scoped)
 				condition_block = _codegen->leave_block_and_branch_conditional(condition_value, loop_block, merge_block);
 			}
 
-			{ // Parse loop body block
+			// Parse loop body block
+			{
 				_codegen->enter_block(loop_block);
 
 				_loop_break_target_stack.push_back(merge_block);
@@ -709,7 +743,8 @@ bool reshadefx::parser::parse_statement(bool scoped)
 				loop_block = _codegen->leave_block_and_branch(continue_label);
 			}
 
-			{ // Branch back to the loop header in empty continue block
+			// Branch back to the loop header in empty continue block
+			{
 				_codegen->enter_block(continue_label);
 
 				_codegen->leave_block_and_branch(header_label);
@@ -735,13 +770,15 @@ bool reshadefx::parser::parse_statement(bool scoped)
 			// End current block by branching to the next label
 			const codegen::id prev_block = _codegen->leave_block_and_branch(header_label);
 
-			{ // Begin loop block
+			// Begin loop block
+			{
 				_codegen->enter_block(header_label);
 
 				_codegen->leave_block_and_branch(loop_block);
 			}
 
-			{ // Parse loop body block
+			// Parse loop body block
+			{
 				_codegen->enter_block(loop_block);
 
 				_loop_break_target_stack.push_back(merge_block);
@@ -758,7 +795,8 @@ bool reshadefx::parser::parse_statement(bool scoped)
 				loop_block = _codegen->leave_block_and_branch(continue_label);
 			}
 
-			{ // Continue block does the condition evaluation
+			// Continue block does the condition evaluation
+			{
 				_codegen->enter_block(continue_label);
 
 				expression condition_exp;
@@ -832,7 +870,7 @@ bool reshadefx::parser::parse_statement(bool scoped)
 				// Cannot return to void
 				if (return_type.is_void())
 				{
-					error(statement_location, 3079, "void functions cannot return a value");
+					error(statement_location, 3079, '\'' + _codegen->_current_function->name + "': void functions cannot return a value");
 					// Consume the semicolon that follows the return expression so that parsing may continue
 					accept(';');
 					return false;
@@ -841,7 +879,7 @@ bool reshadefx::parser::parse_statement(bool scoped)
 				// Cannot return arrays from a function
 				if (return_exp.type.is_array() || !type::rank(return_exp.type, return_type))
 				{
-					error(statement_location, 3017, "expression (" + return_exp.type.description() + ") does not match function return type (" + return_type.description() + ')');
+					error(statement_location, 3017, "cannot implicitly convert from '" + return_exp.type.description() + "' to '" + return_type.description() + '\'');
 					accept(';');
 					return false;
 				}
@@ -859,7 +897,7 @@ bool reshadefx::parser::parse_statement(bool scoped)
 			else if (!return_type.is_void())
 			{
 				// No return value was found, but the function expects one
-				error(statement_location, 3080, "function must return a value");
+				error(statement_location, 3080, '\'' + _codegen->_current_function->name + "': function must return a value");
 
 				// Consume the semicolon that follows the return expression so that parsing may continue
 				accept(';');
@@ -1027,7 +1065,7 @@ bool reshadefx::parser::parse_array_length(type &type)
 	return true;
 }
 
-bool reshadefx::parser::parse_annotations(std::vector<annotation> &annotations)
+bool reshadefx::parser::parse_annotations(std::vector<effect::annotation> &annotations)
 {
 	// Check if annotations exist and return early if none do
 	if (!accept('<'))
@@ -1037,7 +1075,8 @@ bool reshadefx::parser::parse_annotations(std::vector<annotation> &annotations)
 
 	while (!peek('>'))
 	{
-		if (type type /* = {} */; accept_type_class(type))
+		type type = {};
+		if (accept_type_class(type))
 			warning(_token.location, 4717, "type prefixes for annotations are deprecated and ignored");
 
 		if (!expect(tokenid::identifier))
@@ -1049,21 +1088,21 @@ bool reshadefx::parser::parse_annotations(std::vector<annotation> &annotations)
 		std::string name = std::move(_token.literal_as_string);
 
 		expression annotation_exp;
-		if (!expect('=') || !parse_expression_multary(annotation_exp) || !expect(';'))
+		if (!expect('=') || !parse_initializer_list(annotation_exp, type) || !expect(';'))
 		{
 			consume_until('>');
 			return false;
 		}
 
-		if (annotation_exp.is_constant)
-		{
-			annotations.push_back({ annotation_exp.type, std::move(name), std::move(annotation_exp.constant) });
-		}
-		else // Continue parsing annotations despite this not being a constant, since the syntax is still correct
+		if (!annotation_exp.is_constant)
 		{
 			parse_success = false;
 			error(annotation_exp.location, 3011, "value must be a literal expression");
+			// Continue parsing annotations despite this not being a constant, since the syntax is still correct
+			continue;
 		}
+
+		annotations.push_back({ annotation_exp.type, std::move(name), std::move(annotation_exp.constant) });
 	}
 
 	return expect('>') && parse_success;
@@ -1071,12 +1110,13 @@ bool reshadefx::parser::parse_annotations(std::vector<annotation> &annotations)
 
 bool reshadefx::parser::parse_struct()
 {
-	const location struct_location = std::move(_token.location);
+	location struct_location = std::move(_token.location);
 
-	struct_type info;
+	std::unique_ptr<struct_type> definition = std::make_unique<struct_type>();
+	struct_type &info = *definition;
 	// The structure name is optional
 	if (accept(tokenid::identifier))
-		info.name = std::move(_token.literal_as_string);
+		info.name = std::move(_token.literal_as_string), struct_location = std::move(_token.location);
 	else
 		info.name = "_anonymous_struct_" + std::to_string(struct_location.line) + '_' + std::to_string(struct_location.column);
 
@@ -1117,6 +1157,11 @@ bool reshadefx::parser::parse_struct()
 			{
 				parse_success = false;
 				error(member.location, 3038, '\'' + member.name + "': struct members cannot be void");
+			}
+			if (member.type.is_string())
+			{
+				parse_success = false;
+				error(member.location, 3038, '\'' + member.name + "': struct members cannot be string");
 			}
 			if (member.type.is_struct()) // Nesting structures would make input/output argument flattening more complicated, so prevent it for now
 			{
@@ -1224,15 +1269,16 @@ bool reshadefx::parser::parse_struct()
 		warning(struct_location, 5001, "struct has no members");
 
 	// Define the structure now that information about all the member types was gathered
-	const codegen::id id = _codegen->define_struct(struct_location, info);
+	const codegen::id id = _codegen->define_struct(struct_location, std::move(definition));
 
 	// Insert the symbol into the symbol table
-	symbol symbol = { symbol_type::structure, id };
+	symbol symbol = { symbol_type::structure, id, { type::t_struct } };
+	symbol.type.base_definition.struct_type = &info;
 
 	if (!insert_symbol(info.name, symbol, true))
 	{
 		error(struct_location, 3003, "redefinition of '" + info.name + '\'');
-		return false;
+		parse_success = false;
 	}
 
 	return expect('}') && parse_success;
@@ -1245,13 +1291,20 @@ bool reshadefx::parser::parse_function(type type, std::string name, shader_type 
 	if (!expect('(')) // Functions always have a parameter list
 		return false;
 
+	if (type.is_string())
+	{
+		error(function_location, 3038, '\'' + name + "': function return type cannot be string");
+		return false;
+	}
+
 	if (type.qualifiers != 0)
 	{
 		error(function_location, 3047, '\'' + name + "': function return type cannot have any qualifiers");
 		return false;
 	}
 
-	function info;
+	std::unique_ptr<function> definition = std::make_unique<function>();
+	function &info = *definition;
 	info.name = name;
 	info.unique_name = 'F' + current_scope().name + name;
 	std::replace(info.unique_name.begin(), info.unique_name.end(), ':', '_');
@@ -1261,8 +1314,6 @@ bool reshadefx::parser::parse_function(type type, std::string name, shader_type 
 	info.num_threads[0] = num_threads[0];
 	info.num_threads[1] = num_threads[1];
 	info.num_threads[2] = num_threads[2];
-
-	_codegen->_current_function = &info;
 
 	bool parse_success = true;
 	bool expect_parenthesis = true;
@@ -1274,7 +1325,6 @@ bool reshadefx::parser::parse_function(type type, std::string name, shader_type 
 		},
 		[this]() {
 			leave_scope();
-			_codegen->_current_function = nullptr;
 		});
 
 	while (!peek(')'))
@@ -1313,6 +1363,11 @@ bool reshadefx::parser::parse_function(type type, std::string name, shader_type 
 		{
 			parse_success = false;
 			error(param.location, 3038, '\'' + param.name + "': function parameters cannot be void");
+		}
+		if (param.type.is_string())
+		{
+			parse_success = false;
+			error(param.location, 3038, '\'' + param.name + "': function parameters cannot be string");
 		}
 
 		if (param.type.has(type::q_extern))
@@ -1466,30 +1521,29 @@ bool reshadefx::parser::parse_function(type type, std::string name, shader_type 
 	}
 
 	// Define the function now that information about the declaration was gathered
-	const codegen::id id = _codegen->define_function(function_location, info);
+	const codegen::id id = _codegen->define_function(function_location, std::move(definition));
 
-	// Insert the function and parameter symbols into the symbol table and update current function pointer to the permanent one
+	// Insert the function and parameter symbols into the symbol table
 	symbol symbol = { symbol_type::function, id, { type::t_function } };
-	symbol.function = &_codegen->get_function(id);
+	symbol.type.base_definition.function = &info;
 
 	if (!insert_symbol(name, symbol, true))
 	{
-		_codegen->leave_function();
-
 		error(function_location, 3003, "redefinition of '" + name + '\'');
-		return false;
+		// Continue parsing the function body, to avoid follow-up syntax errors
+		parse_success = false;
 	}
 
 	for (const member_type &param : info.parameter_list)
 	{
 		if (!insert_symbol(param.name, { symbol_type::variable, param.id, param.type }))
 		{
-			_codegen->leave_function();
-
 			error(param.location, 3003, "redefinition of '" + param.name + '\'');
-			return false;
+			parse_success = false;
 		}
 	}
+
+	_codegen->enter_function(&info);
 
 	// A function has to start with a new block
 	_codegen->enter_block(_codegen->create_block());
@@ -1515,6 +1569,12 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		error(variable_location, 3038, '\'' + name + "': variables cannot be void");
 		return false;
 	}
+	if (type.is_string())
+	{
+		error(variable_location, 3038, '\'' + name + "': variables cannot be string");
+		return false;
+	}
+
 	if (type.has(type::q_in) || type.has(type::q_out))
 	{
 		error(variable_location, 3055, '\'' + name + "': variables cannot be declared 'in' or 'out'");
@@ -1592,9 +1652,9 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 
 	bool parse_success = true;
 	expression initializer;
-	texture texture_info;
-	sampler sampler_info;
-	storage storage_info;
+	effect::texture texture_info;
+	effect::sampler sampler_info;
+	effect::storage storage_info;
 
 	if (accept(':'))
 	{
@@ -1629,7 +1689,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 			if (type.has(type::q_precise))
 				initializer.type.qualifiers |= type::q_precise;
 
-			if (!parse_expression_assignment(initializer))
+			if (!parse_initializer_list(initializer, type))
 				return false;
 
 			if (type.has(type::q_groupshared))
@@ -1645,15 +1705,9 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 				return false;
 			}
 
-			// Check type compatibility
-			if ((!type.is_unbounded_array() && initializer.type.array_length != type.array_length) || !type::rank(initializer.type, type))
+			if (!type::rank(initializer.type, type))
 			{
-				error(initializer.location, 3017, '\'' + name + "': initial value (" + initializer.type.description() + ") does not match variable type (" + type.description() + ')');
-				return false;
-			}
-			if ((initializer.type.rows < type.rows || initializer.type.cols < type.cols) && !initializer.type.is_scalar())
-			{
-				error(initializer.location, 3017, '\'' + name + "': cannot implicitly convert these vector types (from " + initializer.type.description() + " to " + type.description() + ')');
+				error(initializer.location, 3017, "cannot implicitly convert from '" + initializer.type.description() + "' to '" + type.description() + '\'');
 				return false;
 			}
 
@@ -1691,9 +1745,9 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 			}
 
 			// Default texture format to RGBA8 in case it is not specified
-			texture_info.format = texture_format::rgba8;
+			texture_info.format = effect::texture_format::rgba8;
 			// Integral texture formats cannot use linear filtering, so default to point filtering for them
-			sampler_info.filter = type.is_integral() ? filter_mode::min_mag_mip_point : filter_mode::min_mag_mip_linear;
+			sampler_info.filter = type.is_integral() ? effect::filter_mode::min_mag_mip_point : effect::filter_mode::min_mag_mip_linear;
 
 			while (!peek('}'))
 			{
@@ -1728,28 +1782,28 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 						{ "NONE", 0 }, { "POINT", 0 },
 						{ "LINEAR", 1 },
 						{ "ANISOTROPIC", 0x55 },
-						{ "WRAP", uint32_t(texture_address_mode::wrap) }, { "REPEAT", uint32_t(texture_address_mode::wrap) },
-						{ "MIRROR", uint32_t(texture_address_mode::mirror) },
-						{ "CLAMP", uint32_t(texture_address_mode::clamp) },
-						{ "BORDER", uint32_t(texture_address_mode::border) },
-						{ "R8", uint32_t(texture_format::r8) },
-						{ "R16", uint32_t(texture_format::r16) },
-						{ "R16F", uint32_t(texture_format::r16f) },
-						{ "R32I", uint32_t(texture_format::r32i) },
-						{ "R32U", uint32_t(texture_format::r32u) },
-						{ "R32F", uint32_t(texture_format::r32f) },
-						{ "RG8", uint32_t(texture_format::rg8) }, { "R8G8", uint32_t(texture_format::rg8) },
-						{ "RG16", uint32_t(texture_format::rg16) }, { "R16G16", uint32_t(texture_format::rg16) },
-						{ "RG16F", uint32_t(texture_format::rg16f) }, { "R16G16F", uint32_t(texture_format::rg16f) },
-						{ "RG32F", uint32_t(texture_format::rg32f) }, { "R32G32F", uint32_t(texture_format::rg32f) },
-						{ "RGBA8", uint32_t(texture_format::rgba8) }, { "R8G8B8A8", uint32_t(texture_format::rgba8) },
-						{ "RGBA16", uint32_t(texture_format::rgba16) }, { "R16G16B16A16", uint32_t(texture_format::rgba16) },
-						{ "RGBA16F", uint32_t(texture_format::rgba16f) }, { "R16G16B16A16F", uint32_t(texture_format::rgba16f) },
-						{ "RGBA32I", uint32_t(texture_format::rgba32i) }, { "R32G32B32A32I", uint32_t(texture_format::rgba32i) },
-						{ "RGBA32U", uint32_t(texture_format::rgba32u) }, { "R32G32B32A32U", uint32_t(texture_format::rgba32u) },
-						{ "RGBA32F", uint32_t(texture_format::rgba32f) }, { "R32G32B32A32F", uint32_t(texture_format::rgba32f) },
-						{ "RGB10A2", uint32_t(texture_format::rgb10a2) }, { "R10G10B10A2", uint32_t(texture_format::rgb10a2) },
-						{ "RG11B10F", uint32_t(texture_format::rg11b10f) }, { "R11G11B10F", uint32_t(texture_format::rg11b10f) },
+						{ "WRAP", uint32_t(effect::texture_address_mode::wrap) }, { "REPEAT", uint32_t(effect::texture_address_mode::wrap) },
+						{ "MIRROR", uint32_t(effect::texture_address_mode::mirror) },
+						{ "CLAMP", uint32_t(effect::texture_address_mode::clamp) },
+						{ "BORDER", uint32_t(effect::texture_address_mode::border) },
+						{ "R8", uint32_t(effect::texture_format::r8) },
+						{ "R16", uint32_t(effect::texture_format::r16) },
+						{ "R16F", uint32_t(effect::texture_format::r16f) },
+						{ "R32I", uint32_t(effect::texture_format::r32i) },
+						{ "R32U", uint32_t(effect::texture_format::r32u) },
+						{ "R32F", uint32_t(effect::texture_format::r32f) },
+						{ "RG8", uint32_t(effect::texture_format::rg8) }, { "R8G8", uint32_t(effect::texture_format::rg8) },
+						{ "RG16", uint32_t(effect::texture_format::rg16) }, { "R16G16", uint32_t(effect::texture_format::rg16) },
+						{ "RG16F", uint32_t(effect::texture_format::rg16f) }, { "R16G16F", uint32_t(effect::texture_format::rg16f) },
+						{ "RG32F", uint32_t(effect::texture_format::rg32f) }, { "R32G32F", uint32_t(effect::texture_format::rg32f) },
+						{ "RGBA8", uint32_t(effect::texture_format::rgba8) }, { "R8G8B8A8", uint32_t(effect::texture_format::rgba8) },
+						{ "RGBA16", uint32_t(effect::texture_format::rgba16) }, { "R16G16B16A16", uint32_t(effect::texture_format::rgba16) },
+						{ "RGBA16F", uint32_t(effect::texture_format::rgba16f) }, { "R16G16B16A16F", uint32_t(effect::texture_format::rgba16f) },
+						{ "RGBA32I", uint32_t(effect::texture_format::rgba32i) }, { "R32G32B32A32I", uint32_t(effect::texture_format::rgba32i) },
+						{ "RGBA32U", uint32_t(effect::texture_format::rgba32u) }, { "R32G32B32A32U", uint32_t(effect::texture_format::rgba32u) },
+						{ "RGBA32F", uint32_t(effect::texture_format::rgba32f) }, { "R32G32B32A32F", uint32_t(effect::texture_format::rgba32f) },
+						{ "RGB10A2", uint32_t(effect::texture_format::rgb10a2) }, { "R10G10B10A2", uint32_t(effect::texture_format::rgb10a2) },
+						{ "RG11B10F", uint32_t(effect::texture_format::rg11b10f) }, { "R11G11B10F", uint32_t(effect::texture_format::rg11b10f) },
 					};
 
 					// Look up identifier in list of possible enumeration names
@@ -1785,7 +1839,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 
 					if (type.is_sampler() || type.is_storage())
 					{
-						texture &target_info = _codegen->get_texture(property_exp.base);
+						effect::texture &target_info = _codegen->get_texture(property_exp.base);
 						if (type.is_storage())
 							// Texture is used as storage
 							target_info.storage_access = true;
@@ -1823,7 +1877,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 							// Also ensures negative values do not cause problems
 							texture_info.levels = value > 0 && value <= std::numeric_limits<uint16_t>::max() ? static_cast<uint16_t>(value) : 1;
 						else if (property_name == "Format")
-							texture_info.format = static_cast<texture_format>(value);
+							texture_info.format = static_cast<effect::texture_format>(value);
 						else
 							error(property_location, 3004, "unrecognized property '" + property_name + '\'');
 					}
@@ -1832,18 +1886,18 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 						if (property_name == "SRGBTexture" || property_name == "SRGBReadEnable")
 							sampler_info.srgb = value != 0;
 						else if (property_name == "AddressU")
-							sampler_info.address_u = static_cast<texture_address_mode>(value);
+							sampler_info.address_u = static_cast<effect::texture_address_mode>(value);
 						else if (property_name == "AddressV")
-							sampler_info.address_v = static_cast<texture_address_mode>(value);
+							sampler_info.address_v = static_cast<effect::texture_address_mode>(value);
 						else if (property_name == "AddressW")
-							sampler_info.address_w = static_cast<texture_address_mode>(value);
+							sampler_info.address_w = static_cast<effect::texture_address_mode>(value);
 						else if (property_name == "MinFilter")
 							// Combine sampler filter components into a single filter enumeration value
-							sampler_info.filter = static_cast<filter_mode>((uint32_t(sampler_info.filter) & 0x4F) | ((value & 0x03) << 4) | (value & 0x40));
+							sampler_info.filter = static_cast<effect::filter_mode>((uint32_t(sampler_info.filter) & 0x4F) | ((value & 0x03) << 4) | (value & 0x40));
 						else if (property_name == "MagFilter")
-							sampler_info.filter = static_cast<filter_mode>((uint32_t(sampler_info.filter) & 0x73) | ((value & 0x03) << 2) | (value & 0x40));
+							sampler_info.filter = static_cast<effect::filter_mode>((uint32_t(sampler_info.filter) & 0x73) | ((value & 0x03) << 2) | (value & 0x40));
 						else if (property_name == "MipFilter")
-							sampler_info.filter = static_cast<filter_mode>((uint32_t(sampler_info.filter) & 0x7C) | ((value & 0x03)     ) | (value & 0x40));
+							sampler_info.filter = static_cast<effect::filter_mode>((uint32_t(sampler_info.filter) & 0x7C) | ((value & 0x03)     ) | (value & 0x40));
 						else if (property_name == "MinLOD" || property_name == "MaxMipLevel")
 							sampler_info.min_lod = static_cast<float>(value);
 						else if (property_name == "MaxLOD")
@@ -1895,7 +1949,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		assert(global);
 
 		texture_info.name = name;
-		texture_info.type = static_cast<texture_type>(type.texture_dimension());
+		texture_info.type = static_cast<effect::texture_type>(type.texture_dimension());
 
 		// Add namespace scope to avoid name clashes
 		texture_info.unique_name = 'V' + current_scope().name + name;
@@ -1903,7 +1957,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 
 		texture_info.annotations = std::move(sampler_info.annotations);
 
-		const codegen::id id = _codegen->define_texture(variable_location, texture_info);
+		const codegen::id id = _codegen->define_texture(variable_location, std::move(texture_info));
 		symbol = { symbol_type::variable, id, type };
 	}
 	// Samplers are actually combined image samplers
@@ -1922,9 +1976,9 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 			return false;
 		}
 
-		if (texture_info.format != texture_format::unknown)
+		if (texture_info.format != effect::texture_format::unknown)
 		{
-			if (sampler_info.srgb && texture_info.format != texture_format::rgba8)
+			if (sampler_info.srgb && texture_info.format != effect::texture_format::rgba8)
 			{
 				error(variable_location, 4582, '\'' + name + "': texture does not support sRGB sampling (only textures with RGBA8 format do)");
 				return false;
@@ -1933,16 +1987,16 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 			bool matching_type = false;
 			switch (texture_info.format)
 			{
-			case texture_format::r32i:
+			case effect::texture_format::r32i:
 				matching_type = type.is_integral() && type.is_signed() && type.rows == 1 && type.cols == 1;
 				break;
-			case texture_format::r32u:
+			case effect::texture_format::r32u:
 				matching_type = type.is_integral() && type.is_unsigned() && type.rows == 1 && type.cols == 1;
 				break;
-			case texture_format::rgba32i:
+			case effect::texture_format::rgba32i:
 				matching_type = type.is_integral() && type.is_signed() && type.rows == 4 && type.cols == 1;
 				break;
-			case texture_format::rgba32u:
+			case effect::texture_format::rgba32u:
 				matching_type = type.is_integral() && type.is_unsigned() && type.rows == 4 && type.cols == 1;
 				break;
 			default:
@@ -1960,8 +2014,8 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		{
 			// Set appropriate texture format so that code generation can choose correct texture type
 			texture_info.format = type.is_signed() ?
-				(type.rows > 1 ? texture_format::rgba32i : texture_format::r32i) :
-				(type.rows > 1 ? texture_format::rgba32u : texture_format::r32u);
+				(type.rows > 1 ? effect::texture_format::rgba32i : effect::texture_format::r32i) :
+				(type.rows > 1 ? effect::texture_format::rgba32u : effect::texture_format::r32u);
 		}
 
 		sampler_info.name = name;
@@ -1971,7 +2025,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		sampler_info.unique_name = 'V' + current_scope().name + name;
 		std::replace(sampler_info.unique_name.begin(), sampler_info.unique_name.end(), ':', '_');
 
-		const codegen::id id = _codegen->define_sampler(variable_location, texture_info, sampler_info);
+		const codegen::id id = _codegen->define_sampler(variable_location, texture_info, std::move(sampler_info));
 		symbol = { symbol_type::variable, id, type };
 	}
 	else if (type.is_storage())
@@ -1989,21 +2043,21 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 			return false;
 		}
 
-		if (texture_info.format != texture_format::unknown)
+		if (texture_info.format != effect::texture_format::unknown)
 		{
 			bool matching_type = false;
 			switch (texture_info.format)
 			{
-			case texture_format::r32i:
+			case effect::texture_format::r32i:
 				matching_type = type.is_integral() && type.is_signed() && type.rows == 1 && type.cols == 1;
 				break;
-			case texture_format::r32u:
+			case effect::texture_format::r32u:
 				matching_type = type.is_integral() && type.is_unsigned() && type.rows == 1 && type.cols == 1;
 				break;
-			case texture_format::rgba32i:
+			case effect::texture_format::rgba32i:
 				matching_type = type.is_integral() && type.is_signed() && type.rows == 4 && type.cols == 1;
 				break;
-			case texture_format::rgba32u:
+			case effect::texture_format::rgba32u:
 				matching_type = type.is_integral() && type.is_unsigned() && type.rows == 4 && type.cols == 1;
 				break;
 			default:
@@ -2021,8 +2075,8 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		{
 			// Set appropriate texture format so that code generation can choose correct texture type
 			texture_info.format = type.is_signed() ?
-				(type.rows > 1 ? texture_format::rgba32i : texture_format::r32i) :
-				(type.rows > 1 ? texture_format::rgba32u : texture_format::r32u);
+				(type.rows > 1 ? effect::texture_format::rgba32i : effect::texture_format::r32i) :
+				(type.rows > 1 ? effect::texture_format::rgba32u : effect::texture_format::r32u);
 		}
 
 		storage_info.name = name;
@@ -2035,7 +2089,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		if (storage_info.level > texture_info.levels - 1)
 			storage_info.level = texture_info.levels - 1;
 
-		const codegen::id id = _codegen->define_storage(variable_location, texture_info, storage_info);
+		const codegen::id id = _codegen->define_storage(variable_location, texture_info, std::move(storage_info));
 		symbol = { symbol_type::variable, id, type };
 	}
 	// Uniform variables are put into a global uniform buffer structure
@@ -2043,7 +2097,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 	{
 		assert(global);
 
-		uniform uniform_info;
+		effect::uniform uniform_info;
 		uniform_info.name = name;
 		uniform_info.type = type;
 
@@ -2056,7 +2110,7 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		uniform_info.initializer_value = std::move(initializer.constant);
 		uniform_info.has_initializer_value = initializer.is_constant;
 
-		const codegen::id id = _codegen->define_uniform(variable_location, uniform_info);
+		const codegen::id id = _codegen->define_uniform(variable_location, std::move(uniform_info));
 		symbol = { symbol_type::variable, id, type };
 	}
 	// All other variables are separate entities
@@ -2066,10 +2120,10 @@ bool reshadefx::parser::parse_variable(type type, std::string name, bool global)
 		std::string unique_name = global ? 'V' + current_scope().name + name : name;
 		std::replace(unique_name.begin(), unique_name.end(), ':', '_');
 
-		symbol = { symbol_type::variable, 0, type };
-		symbol.id = _codegen->define_variable(variable_location, type, std::move(unique_name), global,
+		const codegen::id id = _codegen->define_variable(variable_location, type, std::move(unique_name), global,
 			// Shared variables cannot have an initializer
 			type.has(type::q_groupshared) ? 0 : _codegen->emit_load(initializer));
+		symbol = { symbol_type::variable, id, type };
 	}
 
 	// Insert the symbol into the symbol table
@@ -2087,7 +2141,7 @@ bool reshadefx::parser::parse_technique()
 	if (!expect(tokenid::identifier))
 		return false;
 
-	technique info;
+	effect::technique info;
 	info.name = std::move(_token.literal_as_string);
 
 	bool parse_success = parse_annotations(info.annotations);
@@ -2097,7 +2151,7 @@ bool reshadefx::parser::parse_technique()
 
 	while (!peek('}'))
 	{
-		pass pass;
+		effect::pass pass;
 		if (parse_technique_pass(pass))
 		{
 			info.passes.push_back(std::move(pass));
@@ -2117,7 +2171,7 @@ bool reshadefx::parser::parse_technique()
 
 	return expect('}') && parse_success;
 }
-bool reshadefx::parser::parse_technique_pass(pass &info)
+bool reshadefx::parser::parse_technique_pass(effect::pass &info)
 {
 	if (!expect(tokenid::pass))
 		return false;
@@ -2235,7 +2289,7 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 						error(state_location, 3020, "type mismatch, expected function name");
 					}
 					else if (std::count_if(_codegen->_functions.begin(), _codegen->_functions.end(),
-						[&unique_name = symbol.function->unique_name](const std::unique_ptr<function> &info) { return info->unique_name == unique_name; }) > 1)
+						[&unique_name = symbol.type.base_definition.function->unique_name](const std::unique_ptr<function> &info) { return info->unique_name == unique_name; }) > 1)
 					{
 						parse_success = false;
 						error(state_location, 3067, "ambiguous function '" + identifier + '\'');
@@ -2246,38 +2300,48 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 						switch (state_name[0])
 						{
 						case 'V':
-							vs_info = *symbol.function;
+							vs_info = *symbol.type.base_definition.function;
 							if (vs_info.type != shader_type::unknown && vs_info.type != shader_type::vertex)
 							{
 								parse_success = false;
 								error(state_location, 3020, "type mismatch, expected vertex shader function");
 								break;
 							}
+
 							vs_info.type = shader_type::vertex;
+
+							assert(!vs_info.unique_name.empty() && vs_info.unique_name[0] == 'F');
+							vs_info.unique_name[0] = 'E';
 							_codegen->define_entry_point(vs_info);
 							info.vs_entry_point = vs_info.unique_name;
 							break;
 						case 'P':
-							ps_info = *symbol.function;
+							ps_info = *symbol.type.base_definition.function;
 							if (ps_info.type != shader_type::unknown && ps_info.type != shader_type::pixel)
 							{
 								parse_success = false;
 								error(state_location, 3020, "type mismatch, expected pixel shader function");
 								break;
 							}
+
 							ps_info.type = shader_type::pixel;
+
+							assert(!ps_info.unique_name.empty() && ps_info.unique_name[0] == 'F');
+							ps_info.unique_name[0] = 'E';
 							_codegen->define_entry_point(ps_info);
 							info.ps_entry_point = ps_info.unique_name;
 							break;
 						case 'C':
-							cs_info = *symbol.function;
+							cs_info = *symbol.type.base_definition.function;
 							if (cs_info.type != shader_type::unknown && cs_info.type != shader_type::compute)
 							{
 								parse_success = false;
 								error(state_location, 3020, "type mismatch, expected compute shader function");
 								break;
 							}
+
 							cs_info.type = shader_type::compute;
+
 							// Only use number of threads from pass when specified, otherwise fall back to number specified on the function definition with an attribute
 							if (num_threads[0] != 0)
 							{
@@ -2291,6 +2355,15 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 								cs_info.num_threads[1] = std::max(cs_info.num_threads[1], 1);
 								cs_info.num_threads[2] = std::max(cs_info.num_threads[2], 1);
 							}
+
+							// Modify entry point name so each thread configuration is made separate
+							cs_info.unique_name +=
+								'_' + std::to_string(cs_info.num_threads[0]) +
+								'_' + std::to_string(cs_info.num_threads[1]) +
+								'_' + std::to_string(cs_info.num_threads[2]);
+
+							assert(!cs_info.unique_name.empty() && cs_info.unique_name[0] == 'F');
+							cs_info.unique_name[0] = 'E';
 							_codegen->define_entry_point(cs_info);
 							info.cs_entry_point = cs_info.unique_name;
 							break;
@@ -2318,7 +2391,7 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 					}
 					else
 					{
-						texture &target_info = _codegen->get_texture(symbol.id);
+						effect::texture &target_info = _codegen->get_texture(symbol.id);
 
 						if (target_info.semantic.empty())
 						{
@@ -2340,7 +2413,7 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 							info.render_target_names[target_index] = target_info.unique_name;
 
 							// Only RGBA8 format supports sRGB writes across all APIs
-							if (target_info.format != texture_format::rgba8)
+							if (target_info.format != effect::texture_format::rgba8)
 								targets_support_srgb = false;
 						}
 						else
@@ -2372,42 +2445,42 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 
 				static const std::unordered_map<std::string_view, uint32_t> s_enum_values = {
 					{ "NONE", 0 }, { "ZERO", 0 }, { "ONE", 1 },
-					{ "ADD", uint32_t(blend_op::add) },
-					{ "SUBTRACT", uint32_t(blend_op::subtract) },
-					{ "REVSUBTRACT", uint32_t(blend_op::reverse_subtract) },
-					{ "MIN", uint32_t(blend_op::min) },
-					{ "MAX", uint32_t(blend_op::max) },
-					{ "SRCCOLOR", uint32_t(blend_factor::source_color) },
-					{ "INVSRCCOLOR", uint32_t(blend_factor::one_minus_source_color) },
-					{ "DESTCOLOR", uint32_t(blend_factor::dest_color) },
-					{ "INVDESTCOLOR", uint32_t(blend_factor::one_minus_dest_color) },
-					{ "SRCALPHA", uint32_t(blend_factor::source_alpha) },
-					{ "INVSRCALPHA", uint32_t(blend_factor::one_minus_source_alpha) },
-					{ "DESTALPHA", uint32_t(blend_factor::dest_alpha) },
-					{ "INVDESTALPHA", uint32_t(blend_factor::one_minus_dest_alpha) },
-					{ "KEEP", uint32_t(stencil_op::keep) },
-					{ "REPLACE", uint32_t(stencil_op::replace) },
-					{ "INVERT", uint32_t(stencil_op::invert) },
-					{ "INCR", uint32_t(stencil_op::increment) },
-					{ "INCRSAT", uint32_t(stencil_op::increment_saturate) },
-					{ "DECR", uint32_t(stencil_op::decrement) },
-					{ "DECRSAT", uint32_t(stencil_op::decrement_saturate) },
-					{ "NEVER", uint32_t(stencil_func::never) },
-					{ "EQUAL", uint32_t(stencil_func::equal) },
-					{ "NEQUAL", uint32_t(stencil_func::not_equal) }, { "NOTEQUAL", uint32_t(stencil_func::not_equal)  },
-					{ "LESS", uint32_t(stencil_func::less) },
-					{ "GREATER", uint32_t(stencil_func::greater) },
-					{ "LEQUAL", uint32_t(stencil_func::less_equal) }, { "LESSEQUAL", uint32_t(stencil_func::less_equal) },
-					{ "GEQUAL", uint32_t(stencil_func::greater_equal) }, { "GREATEREQUAL", uint32_t(stencil_func::greater_equal) },
-					{ "ALWAYS", uint32_t(stencil_func::always) },
-					{ "POINTS", uint32_t(primitive_topology::point_list) },
-					{ "POINTLIST", uint32_t(primitive_topology::point_list) },
-					{ "LINES", uint32_t(primitive_topology::line_list) },
-					{ "LINELIST", uint32_t(primitive_topology::line_list) },
-					{ "LINESTRIP", uint32_t(primitive_topology::line_strip) },
-					{ "TRIANGLES", uint32_t(primitive_topology::triangle_list) },
-					{ "TRIANGLELIST", uint32_t(primitive_topology::triangle_list) },
-					{ "TRIANGLESTRIP", uint32_t(primitive_topology::triangle_strip) },
+					{ "ADD", uint32_t(effect::blend_op::add) },
+					{ "SUBTRACT", uint32_t(effect::blend_op::subtract) },
+					{ "REVSUBTRACT", uint32_t(effect::blend_op::reverse_subtract) },
+					{ "MIN", uint32_t(effect::blend_op::min) },
+					{ "MAX", uint32_t(effect::blend_op::max) },
+					{ "SRCCOLOR", uint32_t(effect::blend_factor::source_color) },
+					{ "INVSRCCOLOR", uint32_t(effect::blend_factor::one_minus_source_color) },
+					{ "DESTCOLOR", uint32_t(effect::blend_factor::dest_color) },
+					{ "INVDESTCOLOR", uint32_t(effect::blend_factor::one_minus_dest_color) },
+					{ "SRCALPHA", uint32_t(effect::blend_factor::source_alpha) },
+					{ "INVSRCALPHA", uint32_t(effect::blend_factor::one_minus_source_alpha) },
+					{ "DESTALPHA", uint32_t(effect::blend_factor::dest_alpha) },
+					{ "INVDESTALPHA", uint32_t(effect::blend_factor::one_minus_dest_alpha) },
+					{ "KEEP", uint32_t(effect::stencil_op::keep) },
+					{ "REPLACE", uint32_t(effect::stencil_op::replace) },
+					{ "INVERT", uint32_t(effect::stencil_op::invert) },
+					{ "INCR", uint32_t(effect::stencil_op::increment) },
+					{ "INCRSAT", uint32_t(effect::stencil_op::increment_saturate) },
+					{ "DECR", uint32_t(effect::stencil_op::decrement) },
+					{ "DECRSAT", uint32_t(effect::stencil_op::decrement_saturate) },
+					{ "NEVER", uint32_t(effect::stencil_func::never) },
+					{ "EQUAL", uint32_t(effect::stencil_func::equal) },
+					{ "NEQUAL", uint32_t(effect::stencil_func::not_equal) }, { "NOTEQUAL", uint32_t(effect::stencil_func::not_equal)  },
+					{ "LESS", uint32_t(effect::stencil_func::less) },
+					{ "GREATER", uint32_t(effect::stencil_func::greater) },
+					{ "LEQUAL", uint32_t(effect::stencil_func::less_equal) }, { "LESSEQUAL", uint32_t(effect::stencil_func::less_equal) },
+					{ "GEQUAL", uint32_t(effect::stencil_func::greater_equal) }, { "GREATEREQUAL", uint32_t(effect::stencil_func::greater_equal) },
+					{ "ALWAYS", uint32_t(effect::stencil_func::always) },
+					{ "POINTS", uint32_t(effect::primitive_topology::point_list) },
+					{ "POINTLIST", uint32_t(effect::primitive_topology::point_list) },
+					{ "LINES", uint32_t(effect::primitive_topology::line_list) },
+					{ "LINELIST", uint32_t(effect::primitive_topology::line_list) },
+					{ "LINESTRIP", uint32_t(effect::primitive_topology::line_strip) },
+					{ "TRIANGLES", uint32_t(effect::primitive_topology::triangle_list) },
+					{ "TRIANGLELIST", uint32_t(effect::primitive_topology::triangle_list) },
+					{ "TRIANGLESTRIP", uint32_t(effect::primitive_topology::triangle_strip) },
 				};
 
 				// Look up identifier in list of possible enumeration names
@@ -2451,12 +2524,12 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 			else if (state_name == "ClearRenderTargets")
 				info.clear_render_targets = (value != 0);
 			IMPLEMENT_STATE_VALUE_INDEXED(BlendEnable, blend_enable, value != 0)
-			IMPLEMENT_STATE_VALUE_INDEXED(SrcBlend, source_color_blend_factor, static_cast<blend_factor>(value))
-			IMPLEMENT_STATE_VALUE_INDEXED(SrcBlendAlpha, source_alpha_blend_factor, static_cast<blend_factor>(value))
-			IMPLEMENT_STATE_VALUE_INDEXED(BlendOp, color_blend_op, static_cast<blend_op>(value))
-			IMPLEMENT_STATE_VALUE_INDEXED(DestBlend, dest_color_blend_factor, static_cast<blend_factor>(value))
-			IMPLEMENT_STATE_VALUE_INDEXED(DestBlendAlpha, dest_alpha_blend_factor, static_cast<blend_factor>(value))
-			IMPLEMENT_STATE_VALUE_INDEXED(BlendOpAlpha, alpha_blend_op, static_cast<blend_op>(value))
+			IMPLEMENT_STATE_VALUE_INDEXED(SrcBlend, source_color_blend_factor, static_cast<effect::blend_factor>(value))
+			IMPLEMENT_STATE_VALUE_INDEXED(SrcBlendAlpha, source_alpha_blend_factor, static_cast<effect::blend_factor>(value))
+			IMPLEMENT_STATE_VALUE_INDEXED(BlendOp, color_blend_op, static_cast<effect::blend_op>(value))
+			IMPLEMENT_STATE_VALUE_INDEXED(DestBlend, dest_color_blend_factor, static_cast<effect::blend_factor>(value))
+			IMPLEMENT_STATE_VALUE_INDEXED(DestBlendAlpha, dest_alpha_blend_factor, static_cast<effect::blend_factor>(value))
+			IMPLEMENT_STATE_VALUE_INDEXED(BlendOpAlpha, alpha_blend_op, static_cast<effect::blend_op>(value))
 			else if (state_name == "SRGBWriteEnable")
 				info.srgb_write_enable = (value != 0);
 			IMPLEMENT_STATE_VALUE_INDEXED(ColorWriteMask, render_target_write_mask, value & 0xFF)
@@ -2470,15 +2543,15 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 			else if (state_name == "StencilRef")
 				info.stencil_reference_value = value & 0xFF;
 			else if (state_name == "StencilFunc")
-				info.stencil_comparison_func = static_cast<stencil_func>(value);
+				info.stencil_comparison_func = static_cast<effect::stencil_func>(value);
 			else if (state_name == "StencilPass" || state_name == "StencilPassOp")
-				info.stencil_pass_op = static_cast<stencil_op>(value);
+				info.stencil_pass_op = static_cast<effect::stencil_op>(value);
 			else if (state_name == "StencilFail" || state_name == "StencilFailOp")
-				info.stencil_fail_op = static_cast<stencil_op>(value);
+				info.stencil_fail_op = static_cast<effect::stencil_op>(value);
 			else if (state_name == "StencilZFail" || state_name == "StencilDepthFail" || state_name == "StencilDepthFailOp")
-				info.stencil_depth_fail_op = static_cast<stencil_op>(value);
+				info.stencil_depth_fail_op = static_cast<effect::stencil_op>(value);
 			else if (state_name == "PrimitiveType" || state_name == "PrimitiveTopology")
-				info.topology = static_cast<primitive_topology>(value);
+				info.topology = static_cast<effect::primitive_topology>(value);
 			else if (state_name == "VertexCount")
 				info.num_vertices = value;
 			else if (state_name == "DispatchSizeX")
@@ -2594,23 +2667,25 @@ bool reshadefx::parser::parse_technique_pass(pass &info)
 				}
 			}
 
-			for (codegen::id id : vs_info.referenced_samplers)
+			for (const function *const entry_point : { &vs_info, &ps_info })
 			{
-				const sampler &sampler = _codegen->get_sampler(id);
-				if (std::find(std::begin(info.render_target_names), std::end(info.render_target_names), sampler.texture_name) != std::end(info.render_target_names))
-					error(pass_location, 3020, '\'' + sampler.texture_name + "': cannot sample from texture that is also used as render target in the same pass");
-			}
-			for (codegen::id id : ps_info.referenced_samplers)
-			{
-				const sampler &sampler = _codegen->get_sampler(id);
-				if (std::find(std::begin(info.render_target_names), std::end(info.render_target_names), sampler.texture_name) != std::end(info.render_target_names))
-					error(pass_location, 3020, '\'' + sampler.texture_name + "': cannot sample from texture that is also used as render target in the same pass");
+				for (codegen::id id : entry_point->referenced_samplers)
+				{
+					const effect::sampler &sampler = _codegen->get_sampler(id);
+					if (std::find(std::begin(info.render_target_names), std::end(info.render_target_names), sampler.texture_name) != std::end(info.render_target_names))
+					{
+						// Render target and sampler texture names are unique names, so look up the texture to report the name it was declared with
+						const effect::texture &target_info = *std::find_if(_codegen->module().textures.begin(), _codegen->module().textures.end(),
+							[&sampler](const effect::texture &info) { return info.unique_name == sampler.texture_name; });
+						error(pass_location, 3020, '\'' + target_info.name + "': cannot sample from texture that is also used as render target in the same pass");
+					}
+				}
 			}
 
 			if (!vs_info.referenced_storages.empty() || !ps_info.referenced_storages.empty())
 			{
 				parse_success = false;
-				error(pass_location, 3667, "storage writes are only valid in compute shaders");
+				error(pass_location, 3667, "storage objects can only be used in compute shaders");
 			}
 
 			// Verify render target format supports sRGB writes if enabled
@@ -2637,9 +2712,9 @@ void reshadefx::codegen::optimize_bindings()
 	std::vector<sampler_group> sampler_groups;
 
 	// Build a list of samplers referenced by all vertex and pixel shader combinations
-	for (const technique &tech : _module.techniques)
+	for (const effect::technique &tech : _module.techniques)
 	{
-		for (const pass &pass : tech.passes)
+		for (const effect::pass &pass : tech.passes)
 		{
 			if (!pass.cs_entry_point.empty())
 				continue;
@@ -2698,9 +2773,9 @@ void reshadefx::codegen::optimize_bindings()
 	}
 
 	// Finally apply the generated bindings to all passes
-	for (technique &tech : _module.techniques)
+	for (effect::technique &tech : _module.techniques)
 	{
-		for (pass &pass : tech.passes)
+		for (effect::pass &pass : tech.passes)
 		{
 			std::vector<id> referenced_samplers;
 			std::vector<id> referenced_storages;
@@ -2735,14 +2810,14 @@ void reshadefx::codegen::optimize_bindings()
 				if (referenced_samplers[binding] == 0)
 					continue;
 
-				const sampler &sampler = get_sampler(referenced_samplers[binding]);
+				const effect::sampler &sampler = get_sampler(referenced_samplers[binding]);
 
-				sampler_binding s;
+				effect::sampler_binding s;
 				s.index = &sampler - _module.samplers.data();
 				s.entry_point_binding = binding;
 				pass.sampler_bindings.push_back(s);
 
-				texture_binding t;
+				effect::texture_binding t;
 				t.index = s.index;
 				t.entry_point_binding = s.entry_point_binding;
 				t.srgb = sampler.srgb;
@@ -2754,9 +2829,9 @@ void reshadefx::codegen::optimize_bindings()
 				if (referenced_storages[binding] == 0)
 					continue;
 
-				const storage &storage = get_storage(referenced_storages[binding]);
+				const effect::storage &storage = get_storage(referenced_storages[binding]);
 
-				storage_binding u;
+				effect::storage_binding u;
 				u.index = &storage - _module.storages.data();
 				u.entry_point_binding = binding;
 				pass.storage_bindings.push_back(u);

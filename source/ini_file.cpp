@@ -4,6 +4,7 @@
  */
 
 #include "ini_file.hpp"
+#include "platform_utils.hpp"
 #include <mutex>
 #include <shared_mutex>
 #include <cctype> // std::toupper
@@ -224,7 +225,8 @@ bool reshade::ini_file::flush_cache()
 {
 	bool success = true;
 
-	const std::shared_lock<std::shared_mutex> lock(s_ini_cache_mutex);
+	// Saving modifies the files, so need exclusive access
+	const std::unique_lock<std::shared_mutex> lock(s_ini_cache_mutex);
 
 	// Save all files that were modified in one second intervals
 	for (auto &file : s_ini_cache)
@@ -238,7 +240,7 @@ bool reshade::ini_file::flush_cache(const std::filesystem::path &path)
 {
 	assert(!path.empty() && path.is_absolute());
 
-	const std::shared_lock<std::shared_mutex> lock(s_ini_cache_mutex);
+	const std::unique_lock<std::shared_mutex> lock(s_ini_cache_mutex);
 
 	const auto it = s_ini_cache.find(path);
 	return it != s_ini_cache.end() && it->second->save();

@@ -8,13 +8,49 @@
 #ifdef RESHADE_TEST_APPLICATION
 #include "hook_manager.hpp"
 #endif
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
+#ifdef __linux__
+#include "linux/input.hpp"
+#include "linux/process_environment.hpp"
+#include <dlfcn.h>
+#endif
 #include "lockfree_linear_map.hpp"
+#include "version.h"
+#include <vector>
 #include <cstring> // std::strncmp, std::strncpy
 #include <algorithm> // std::find_if
+#include <mutex>
+#include <unordered_set>
 
-lockfree_linear_map<VkSurfaceKHR, HWND, 16> g_vulkan_surfaces;
+lockfree_linear_map<VkSurfaceKHR, vulkan_surface, 16> g_vulkan_surfaces;
 lockfree_linear_map<void *, vulkan_instance, 16> g_vulkan_instances;
+
+static std::mutex s_surfaces_mutex;
+static std::unordered_set<VkSurfaceKHR> s_destroyed_surfaces;
+
+static const char *get_wsi_kind_name(vulkan_wsi_kind kind)
+{
+	switch (kind)
+	{
+	case vulkan_wsi_kind::win32: return "win32";
+	case vulkan_wsi_kind::wayland: return "wayland";
+	case vulkan_wsi_kind::xcb: return "xcb";
+	case vulkan_wsi_kind::xlib: return "xlib";
+	default: return "unknown";
+	}
+}
+
+static void track_surface(VkSurfaceKHR surface, const vulkan_surface &surface_info)
+{
+	{
+		const std::lock_guard<std::mutex> lock(s_surfaces_mutex);
+		s_destroyed_surfaces.erase(surface);
+		g_vulkan_surfaces.emplace(surface, surface_info);
+	}
+	reshade::log::message(reshade::log::level::info, "Vulkan WSI surface: kind=%s VkSurfaceKHR=%p native_window=%p native_display=%p.", get_wsi_kind_name(surface_info.kind), surface, surface_info.window, surface_info.display);
+}
 
 struct VkLayerInstanceLink
 {
@@ -34,6 +70,11 @@ struct VkLayerInstanceCreateInfo
 
 VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkInstance *pInstance)
 {
+#if defined(__linux__)
+	if (!reshade::process::initialize(pCreateInfo != nullptr && pCreateInfo->pApplicationInfo != nullptr ? pCreateInfo->pApplicationInfo->pApplicationName : nullptr))
+		return VK_ERROR_INITIALIZATION_FAILED;
+#endif
+
 	reshade::log::message(reshade::log::level::info, "Redirecting vkCreateInstance(pCreateInfo = %p, pAllocator = %p, pInstance = %p) ...", pCreateInfo, pAllocator, pInstance);
 
 	assert(pCreateInfo != nullptr && pInstance != nullptr);
@@ -66,6 +107,16 @@ VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo, co
 #endif
 
 	if (trampoline == nullptr || get_instance_proc_addr == nullptr) // Unable to resolve next 'vkCreateInstance' function in the call chain
+		return VK_ERROR_INITIALIZATION_FAILED;
+
+#ifdef _WIN32
+	// 'vkEnumerateInstanceExtensionProperties' is not included in the next 'vkGetInstanceProcAddr' from the call chain, so use global one instead
+	const auto enum_instance_extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(GetProcAddress(GetModuleHandleW(L"vulkan-1.dll"), "vkEnumerateInstanceExtensionProperties"));
+#else
+	void *const vulkan_loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+	const auto enum_instance_extensions = vulkan_loader != nullptr ? reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(dlsym(vulkan_loader, "vkEnumerateInstanceExtensionProperties")) : nullptr;
+#endif
+	if (enum_instance_extensions == nullptr)
 		return VK_ERROR_INITIALIZATION_FAILED;
 
 	reshade::log::message(reshade::log::level::info, "> Dumping enabled instance extensions:");
@@ -108,15 +159,6 @@ VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo, co
 	}
 #endif
 
-#ifdef _WIN32
-	// 'vkEnumerateInstanceExtensionProperties' is not included in the next 'vkGetInstanceProcAddr' from the call chain, so use global one instead
-	const auto enum_instance_extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(GetProcAddress(GetModuleHandleW(L"vulkan-1.dll"), "vkEnumerateInstanceExtensionProperties"));
-#else
-	const auto enum_instance_extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(get_instance_proc_addr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
-#endif
-	if (enum_instance_extensions == nullptr)
-		return VK_ERROR_INITIALIZATION_FAILED;
-
 	std::vector<const char *> enabled_extensions;
 	enabled_extensions.reserve(pCreateInfo->enabledExtensionCount);
 	for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
@@ -139,13 +181,9 @@ VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo, co
 			}
 
 			if (required)
-			{
 				reshade::log::message(reshade::log::level::error, "Required extension \"%s\" is not supported on this instance. Initialization failed.", name);
-			}
 			else
-			{
 				reshade::log::message(reshade::log::level::warning, "Optional extension \"%s\" is not supported on this instance.", name);
-			}
 
 			return false;
 		};
@@ -160,6 +198,9 @@ VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo, co
 		add_extension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME, false);
 #endif
 	}
+#if defined(__linux__)
+	dlclose(vulkan_loader);
+#endif
 
 	VkInstanceCreateInfo create_info = *pCreateInfo;
 	create_info.pApplicationInfo = &app_info;
@@ -234,24 +275,88 @@ VkResult VKAPI_CALL vkCreateWin32SurfaceKHR(VkInstance instance, const VkWin32Su
 		return result;
 	}
 
-	g_vulkan_surfaces.emplace(*pSurface, pCreateInfo->hwnd);
+	track_surface(*pSurface, { vulkan_wsi_kind::win32, pCreateInfo->hwnd, nullptr });
 
 	return VK_SUCCESS;
 }
 #endif
-#if VK_KHR_surface
+#if VK_KHR_wayland_surface
+VkResult VKAPI_CALL vkCreateWaylandSurfaceKHR(VkInstance instance, const VkWaylandSurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
+{
+	reshade::log::message(reshade::log::level::info, "Redirecting vkCreateWaylandSurfaceKHR(instance = %p, pCreateInfo = %p, pAllocator = %p, pSurface = %p) ...", instance, pCreateInfo, pAllocator, pSurface);
+
+	RESHADE_VULKAN_GET_INSTANCE_DISPATCH_PTR(CreateWaylandSurfaceKHR, instance);
+	const VkResult result = trampoline(instance, pCreateInfo, pAllocator, pSurface);
+	if (result != VK_SUCCESS)
+	{
+		reshade::log::message(reshade::log::level::warning, "vkCreateWaylandSurfaceKHR failed with error code %d.", static_cast<int>(result));
+		return result;
+	}
+
+	track_surface(*pSurface, { vulkan_wsi_kind::wayland, pCreateInfo->surface, pCreateInfo->display });
+
+	return VK_SUCCESS;
+}
+#endif
+#if VK_KHR_xcb_surface
+VkResult VKAPI_CALL vkCreateXcbSurfaceKHR(VkInstance instance, const VkXcbSurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
+{
+	reshade::log::message(reshade::log::level::info, "Redirecting vkCreateXcbSurfaceKHR(instance = %p, pCreateInfo = %p, pAllocator = %p, pSurface = %p) ...", instance, pCreateInfo, pAllocator, pSurface);
+
+	RESHADE_VULKAN_GET_INSTANCE_DISPATCH_PTR(CreateXcbSurfaceKHR, instance);
+	const VkResult result = trampoline(instance, pCreateInfo, pAllocator, pSurface);
+	if (result != VK_SUCCESS)
+	{
+		reshade::log::message(reshade::log::level::warning, "vkCreateXcbSurfaceKHR failed with error code %d.", static_cast<int>(result));
+		return result;
+	}
+
+	track_surface(*pSurface, { vulkan_wsi_kind::xcb, reinterpret_cast<void *>(static_cast<uintptr_t>(pCreateInfo->window)), pCreateInfo->connection });
+	return VK_SUCCESS;
+}
+#endif
+#if VK_KHR_xlib_surface
+VkResult VKAPI_CALL vkCreateXlibSurfaceKHR(VkInstance instance, const VkXlibSurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
+{
+	reshade::log::message(reshade::log::level::info, "Redirecting vkCreateXlibSurfaceKHR(instance = %p, pCreateInfo = %p, pAllocator = %p, pSurface = %p) ...", instance, pCreateInfo, pAllocator, pSurface);
+
+	RESHADE_VULKAN_GET_INSTANCE_DISPATCH_PTR(CreateXlibSurfaceKHR, instance);
+	const VkResult result = trampoline(instance, pCreateInfo, pAllocator, pSurface);
+	if (result != VK_SUCCESS)
+	{
+		reshade::log::message(reshade::log::level::warning, "vkCreateXlibSurfaceKHR failed with error code %d.", static_cast<int>(result));
+		return result;
+	}
+
+	track_surface(*pSurface, { vulkan_wsi_kind::xlib, reinterpret_cast<void *>(static_cast<uintptr_t>(pCreateInfo->window)), pCreateInfo->dpy });
+	return VK_SUCCESS;
+}
+#endif
 void     VKAPI_CALL vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks *pAllocator)
 {
-	reshade::log::message(reshade::log::level::info, "Redirecting vkDestroySurfaceKHR(instance = %p, surface = %p, pAllocator = %) ...", instance, surface, pAllocator);
+	reshade::log::message(reshade::log::level::info, "Redirecting vkDestroySurfaceKHR(instance = %p, surface = %p, pAllocator = %p) ...", instance, surface, pAllocator);
 
-	g_vulkan_surfaces.erase(surface);
+	vulkan_surface surface_info;
+	{
+		const std::lock_guard<std::mutex> lock(s_surfaces_mutex);
+		if (g_vulkan_surfaces.erase(surface, surface_info))
+		{
+			s_destroyed_surfaces.insert(surface);
+		}
+		else if (s_destroyed_surfaces.count(surface) != 0)
+		{
+			reshade::log::message(reshade::log::level::warning, "Ignoring repeated vkDestroySurfaceKHR for surface %p.", surface);
+			return;
+		}
+	}
+#if defined(__linux__)
+	if (surface_info.window != nullptr)
+		reshade::input::unregister_surface(surface_info.window, reinterpret_cast<uintptr_t>(surface));
+#endif
 
 	RESHADE_VULKAN_GET_INSTANCE_DISPATCH_PTR(DestroySurfaceKHR, instance);
 	trampoline(instance, surface, pAllocator);
 }
-#endif
-
-extern "C" const char *ReShadeVersion;
 
 static VkResult get_physical_device_tool_properties(VkPhysicalDevice physicalDevice, uint32_t *pToolCount, VkPhysicalDeviceToolProperties *pToolProperties, VkResult(VKAPI_CALL *trampoline)(VkPhysicalDevice, uint32_t *, VkPhysicalDeviceToolProperties *))
 {
@@ -280,7 +385,7 @@ static VkResult get_physical_device_tool_properties(VkPhysicalDevice physicalDev
 
 	VkPhysicalDeviceToolProperties &tool_props = pToolProperties[(*pToolCount)++];
 	std::strncpy(tool_props.name, "ReShade", VK_MAX_EXTENSION_NAME_SIZE);
-	std::strncpy(tool_props.version, ReShadeVersion, VK_MAX_EXTENSION_NAME_SIZE);
+	std::strncpy(tool_props.version, VERSION_STRING_PRODUCT, VK_MAX_EXTENSION_NAME_SIZE);
 	tool_props.purposes = VK_TOOL_PURPOSE_ADDITIONAL_FEATURES_BIT | VK_TOOL_PURPOSE_MODIFYING_FEATURES_BIT;
 	std::strncpy(tool_props.description, "crosire's ReShade post-processing injector", VK_MAX_DESCRIPTION_SIZE);
 	std::strncpy(tool_props.layer, "VK_LAYER_reshade", VK_MAX_EXTENSION_NAME_SIZE);

@@ -11,11 +11,16 @@ class D3D12Device;
 
 class DECLSPEC_UUID("2DCF7A2D-3824-4E6A-9F53-FE7C7D8B633D") D3D12PipelineLibrary final : public ID3D12PipelineLibrary1
 {
-public:
 	D3D12PipelineLibrary(D3D12Device *device, ID3D12PipelineLibrary *original);
 
 	D3D12PipelineLibrary(const D3D12PipelineLibrary &) = delete;
 	D3D12PipelineLibrary &operator=(const D3D12PipelineLibrary &) = delete;
+
+public:
+	static D3D12PipelineLibrary *wrap(D3D12Device *device, IUnknown *original, REFIID riid = __uuidof(ID3D12PipelineLibrary));
+
+	static bool check_interface(REFIID riid, unsigned short &interface_version);
+	bool check_and_upgrade_interface(REFIID riid);
 
 	#pragma region IUnknown
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
@@ -41,8 +46,6 @@ public:
 	#pragma region ID3D12PipelineLibrary1
 	HRESULT STDMETHODCALLTYPE LoadPipeline(LPCWSTR pName, const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid, void **ppPipelineState) override;
 	#pragma endregion
-
-	bool check_and_upgrade_interface(REFIID riid);
 
 	ID3D12PipelineLibrary *_orig;
 	LONG _ref = 1;

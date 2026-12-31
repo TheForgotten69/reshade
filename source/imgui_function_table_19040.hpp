@@ -45,12 +45,14 @@ struct imgui_list_clipper_19040
 	void *TempData;
 };
 
+using imgui_draw_cmd_header_19040 = imgui_draw_cmd_header_19191;
+
 struct imgui_draw_list_19040
 {
 	ImVector<ImDrawCmd> CmdBuffer;
 	ImVector<ImDrawIdx> IdxBuffer;
 	ImVector<ImDrawVert> VtxBuffer;
-	ImDrawListFlags Flags;
+	int Flags; // ImDrawListFlags
 	unsigned int _VtxCurrentIdx;
 	ImDrawListSharedData *_Data;
 	const char *_OwnerName;
@@ -59,7 +61,7 @@ struct imgui_draw_list_19040
 	ImVector<ImVec4> _ClipRectStack;
 	ImVector<ImTextureID> _TextureIdStack;
 	ImVector<ImVec2> _Path;
-	ImDrawCmdHeader _CmdHeader;
+	imgui_draw_cmd_header_19040 _CmdHeader;
 	ImDrawListSplitter _Splitter;
 	float _FringeScale;
 };
@@ -139,9 +141,6 @@ struct imgui_io_19040
 	int MetricsActiveWindows;
 	ImVec2 MouseDelta;
 
-	int KeyMap[666];
-	bool KeysDown[666];
-	float NavInputs[16];
 	void *Ctx;
 
 	ImVec2 MousePos;
@@ -155,7 +154,7 @@ struct imgui_io_19040
 	bool KeyAlt;
 	bool KeySuper;
 	ImGuiKeyChord KeyMods;
-	ImGuiKeyData KeysData[666];
+	ImGuiKeyData KeysData[154];
 	bool WantCaptureMouseUnlessPopupClose;
 	ImVec2 MousePosPrev;
 	ImVec2 MouseClickedPos[5];

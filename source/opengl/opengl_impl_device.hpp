@@ -43,16 +43,18 @@ namespace reshade::opengl
 		bool create_resource_view(api::resource resource, api::resource_usage usage_type, const api::resource_view_desc &desc, api::resource_view *out_view) final;
 		void destroy_resource_view(api::resource_view view) final;
 
-		api::format get_resource_format(GLenum target, GLenum object) const;
+		uint64_t get_buffer_size(GLuint object) const;
+		api::format get_resource_format(GLenum target, GLuint object) const;
 
 		void register_resource_view(GLenum target, GLuint object, api::resource resource);
+		void unregister_resource_view(GLuint object);
 
 		api::resource get_resource_from_view(api::resource_view view) const final;
 		api::resource_view_desc get_resource_view_desc(api::resource_view view) const final;
 
-		uint64_t get_resource_view_gpu_address(api::resource_view) const final { return 0; }
+		uint64_t get_resource_gpu_address(api::resource) const final { return 0; }
 
-		api::resource_view get_framebuffer_attachment(GLuint framebuffer, GLenum type, uint32_t index) const;
+		api::resource_view get_framebuffer_attachment(GLuint framebuffer, GLenum type, uint32_t index = 0) const;
 
 		bool map_buffer_region(api::resource resource, uint64_t offset, uint64_t size, api::map_access access, void **out_data) final;
 		void unmap_buffer_region(api::resource resource) final;

@@ -115,8 +115,11 @@ reshade::vulkan::command_list_immediate_impl::~command_list_immediate_impl()
 	for (VkSemaphore semaphore : _cmd_semaphores)
 		vk.DestroySemaphore(_device->_orig, semaphore, nullptr);
 
-	vk.FreeCommandBuffers(_device->_orig, _cmd_pool, NUM_COMMAND_FRAMES, _cmd_buffers);
-	vk.DestroyCommandPool(_device->_orig, _cmd_pool, nullptr);
+	if (_cmd_pool != VK_NULL_HANDLE)
+	{
+		vk.FreeCommandBuffers(_device->_orig, _cmd_pool, NUM_COMMAND_FRAMES, _cmd_buffers);
+		vk.DestroyCommandPool(_device->_orig, _cmd_pool, nullptr);
+	}
 
 	// Signal to 'command_list_impl' destructor that this is an immediate command list
 	_orig = VK_NULL_HANDLE;
@@ -143,6 +146,9 @@ void reshade::vulkan::command_list_immediate_impl::push_descriptors(api::shader_
 	write.descriptorCount = update.count;
 	write.descriptorType = convert_descriptor_type(update.type);
 
+#if VK_KHR_acceleration_structure
+	VkWriteDescriptorSetAccelerationStructureKHR as_info { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
+#endif
 	temp_mem<VkDescriptorImageInfo> image_info(update.count);
 	switch (update.type)
 	{
@@ -184,6 +190,13 @@ void reshade::vulkan::command_list_immediate_impl::push_descriptors(api::shader_
 	case api::descriptor_type::shader_storage_buffer_with_dynamic_offset:
 		write.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo *>(update.descriptors);
 		break;
+#if VK_KHR_acceleration_structure
+	case api::descriptor_type::acceleration_structure:
+		write.pNext = &as_info;
+		as_info.accelerationStructureCount = update.count;
+		as_info.pAccelerationStructures = static_cast<const VkAccelerationStructureKHR *>(update.descriptors);
+		break;
+#endif
 	default:
 		assert(false);
 		break;
@@ -200,7 +213,7 @@ void reshade::vulkan::command_list_immediate_impl::push_descriptors(api::shader_
 
 	if (vk.AllocateDescriptorSets(_device->_orig, &alloc_info, &write.dstSet) != VK_SUCCESS)
 	{
-		log::message(log::level::error, "Failed to allocate %u transient descriptor handle(s) of type %u!", static_cast<unsigned int>(update.type), update.count);
+		log::message(log::level::error, "Failed to allocate %u transient descriptor handle(s) of type %u!", update.count, static_cast<unsigned int>(update.type));
 		return;
 	}
 
@@ -245,6 +258,8 @@ bool reshade::vulkan::command_list_immediate_impl::flush(VkSubmitInfo *wait_sema
 		return false;
 	}
 
+	VkTimelineSemaphoreSubmitInfo timeline_semaphore_info { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+
 	VkSubmitInfo submit_info { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	submit_info.commandBufferCount = 1;
 	submit_info.pCommandBuffers = &_orig;
@@ -255,8 +270,18 @@ bool reshade::vulkan::command_list_immediate_impl::flush(VkSubmitInfo *wait_sema
 		submit_info.pWaitSemaphores = wait_semaphore_info->pWaitSemaphores;
 		submit_info.pWaitDstStageMask = wait_semaphore_info->pWaitDstStageMask;
 
-		if (wait_semaphore_info->waitSemaphoreCount != 0 ||
-			wait_semaphore_info->signalSemaphoreCount != 0) // Handle case where this is called from 'command_queue_impl::signal'
+		// Any of the semaphores to wait on may be a timeline semaphore, so need to pass on the values to wait for too
+		if (const auto existing_timeline_semaphore_info = find_in_structure_chain<VkTimelineSemaphoreSubmitInfo>(
+				wait_semaphore_info->pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+			existing_timeline_semaphore_info != nullptr && wait_semaphore_info->waitSemaphoreCount != 0)
+		{
+			timeline_semaphore_info.waitSemaphoreValueCount = existing_timeline_semaphore_info->waitSemaphoreValueCount;
+			timeline_semaphore_info.pWaitSemaphoreValues = existing_timeline_semaphore_info->pWaitSemaphoreValues;
+
+			submit_info.pNext = &timeline_semaphore_info;
+		}
+
+		if (wait_semaphore_info->waitSemaphoreCount != 0)
 		{
 			submit_info.signalSemaphoreCount = 1;
 			submit_info.pSignalSemaphores = &_cmd_semaphores[_cmd_index];
@@ -281,7 +306,8 @@ bool reshade::vulkan::command_list_immediate_impl::flush(VkSubmitInfo *wait_sema
 		// The next queue submit should therefore wait on the semaphore that was signaled by this submit
 		wait_semaphore_info->waitSemaphoreCount = submit_info.signalSemaphoreCount;
 		wait_semaphore_info->pWaitSemaphores = submit_info.pSignalSemaphores;
-		assert(wait_semaphore_info->pWaitDstStageMask != nullptr || wait_semaphore_info->waitSemaphoreCount == 0);
+		static constexpr VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		wait_semaphore_info->pWaitDstStageMask = &wait_stage;
 
 		// Continue with next command buffer now that the current one was submitted
 		_cmd_index = (_cmd_index + 1) % NUM_COMMAND_FRAMES;

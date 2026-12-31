@@ -8,8 +8,11 @@
 #include "vulkan_impl_command_list.hpp"
 #include "vulkan_impl_type_convert.hpp"
 #include "dll_log.hpp"
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 #include "lockfree_linear_map.hpp"
+#include "vulkan_interop.hpp"
 #include <cstring> // std::memcpy, std::memset
 #include <algorithm> // std::copy_n, std::max, std::min, std::swap
 
@@ -30,8 +33,13 @@ static bool invoke_begin_render_pass_event(const reshade::vulkan::device_impl *d
 				find_in_structure_chain<VkRenderPassAttachmentBeginInfo>(
 					begin_info, VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO))
 		{
-			attachments = attachment_begin_info->pAttachments;
-			assert(subpass.num_color_attachments <= attachment_begin_info->attachmentCount);
+			// These are only provided at the beginning of the render pass, so need to remember them for subsequent subpasses
+			cmd_impl->current_imageless_attachments.assign(attachment_begin_info->pAttachments, attachment_begin_info->pAttachments + attachment_begin_info->attachmentCount);
+		}
+
+		if (!cmd_impl->current_imageless_attachments.empty())
+		{
+			attachments = cmd_impl->current_imageless_attachments.data();
 		}
 		else
 		{
@@ -88,8 +96,11 @@ static bool invoke_begin_render_pass_event(const reshade::vulkan::device_impl *d
 					transition.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 					transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 					transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-					transition.image = (VkImage)device_impl->get_resource_from_view(rt.view).handle;
-					transition.subresourceRange = { reshade::vulkan::aspect_flags_from_format(desc.format), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+
+					const auto view_data = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_IMAGE_VIEW>((VkImageView)rt.view.handle);
+					transition.image = view_data->create_info.image;
+					transition.subresourceRange = view_data->create_info.subresourceRange;
+					transition.subresourceRange.aspectMask = reshade::vulkan::aspect_flags_from_format(desc.format);
 				}
 			}
 		}
@@ -136,8 +147,11 @@ static bool invoke_begin_render_pass_event(const reshade::vulkan::device_impl *d
 					transition.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 					transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 					transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-					transition.image = (VkImage)device_impl->get_resource_from_view(ds.view).handle;
-					transition.subresourceRange = { reshade::vulkan::aspect_flags_from_format(desc.format), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+
+					const auto view_data = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_IMAGE_VIEW>((VkImageView)ds.view.handle);
+					transition.image = view_data->create_info.image;
+					transition.subresourceRange = view_data->create_info.subresourceRange;
+					transition.subresourceRange.aspectMask = reshade::vulkan::aspect_flags_from_format(desc.format);
 				}
 			}
 		}
@@ -191,7 +205,21 @@ VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer commandBuffer, const Vk
 
 	// Begin does perform an implicit reset if command pool was created with 'VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT'
 	reshade::invoke_addon_event<reshade::addon_event::reset_command_list>(cmd_impl);
+	reshade::vulkan::begin_recorded_state(cmd_impl);
+#endif
 
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(BeginCommandBuffer, device_impl);
+	const VkResult result = trampoline(commandBuffer, pBeginInfo);
+	if (result < VK_SUCCESS)
+	{
+#if RESHADE_VERBOSE_LOG
+		reshade::log::message(reshade::log::level::warning, "vkBeginCommandBuffer failed with error code %d.", static_cast<int>(result));
+#endif
+		return result;
+	}
+
+	// Only invoke render pass events after the command buffer is in the recording state, so that add-ons can record commands in them
+#if RESHADE_ADDON
 	assert(cmd_impl->current_render_pass == VK_NULL_HANDLE);
 
 	if (pBeginInfo->pInheritanceInfo != nullptr && (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0)
@@ -228,14 +256,6 @@ VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer commandBuffer, const Vk
 	}
 #endif
 
-	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(BeginCommandBuffer, device_impl);
-	const VkResult result = trampoline(commandBuffer, pBeginInfo);
-#if RESHADE_VERBOSE_LOG
-	if (result < VK_SUCCESS)
-	{
-		reshade::log::message(reshade::log::level::warning, "vkBeginCommandBuffer failed with error code %d.", static_cast<int>(result));
-	}
-#endif
 	return result;
 }
 VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer commandBuffer)
@@ -245,13 +265,17 @@ VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer commandBuffer)
 #if RESHADE_ADDON
 	const auto cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
 
-	if (cmd_impl->current_render_pass != VK_NULL_HANDLE)
+	if (cmd_impl->_is_in_render_pass)
 	{
 		reshade::invoke_addon_event<reshade::addon_event::end_render_pass>(cmd_impl);
 
 		cmd_impl->current_subpass = std::numeric_limits<uint32_t>::max();
 		cmd_impl->current_render_pass = VK_NULL_HANDLE;
 		cmd_impl->current_framebuffer = VK_NULL_HANDLE;
+		cmd_impl->current_imageless_attachments.clear();
+
+		std::memset(cmd_impl->current_color_attachments, 0, sizeof(cmd_impl->current_color_attachments));
+		cmd_impl->current_depth_stencil_attachment = VK_NULL_HANDLE;
 
 		cmd_impl->_is_in_render_pass = 0;
 	}
@@ -276,6 +300,8 @@ void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindP
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdBindPipeline, device_impl);
 	trampoline(commandBuffer, pipelineBindPoint, pipeline);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_graphics_pipeline(pipelineBindPoint, pipeline);
 
 #if RESHADE_ADDON >= 2
 	if (!reshade::has_addon_event<reshade::addon_event::bind_pipeline>())
@@ -290,18 +316,14 @@ void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindP
 #endif
 }
 
-void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport *pViewports)
-{
-	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
-
-	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetViewport, device_impl);
-	trampoline(commandBuffer, firstViewport, viewportCount, pViewports);
-
 #if RESHADE_ADDON
+static void report_viewports(reshade::vulkan::device_impl *device_impl, VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport *pViewports, bool with_count)
+{
 	if (!reshade::has_addon_event<reshade::addon_event::bind_viewports>())
 		return;
 
 	reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
+	cmd_impl->_viewports_with_count = with_count;
 
 	temp_mem<reshade::api::viewport> viewport_data(viewportCount);
 	for (uint32_t i = 0; i < viewportCount; ++i)
@@ -314,6 +336,33 @@ void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstVi
 	}
 
 	reshade::invoke_addon_event<reshade::addon_event::bind_viewports>(cmd_impl, firstViewport, viewportCount, viewport_data.p);
+}
+#endif
+
+void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport *pViewports)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetViewport, device_impl);
+	trampoline(commandBuffer, firstViewport, viewportCount, pViewports);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_viewports(firstViewport, viewportCount, pViewports, false);
+
+#if RESHADE_ADDON
+	report_viewports(device_impl, commandBuffer, firstViewport, viewportCount, pViewports, false);
+#endif
+}
+void VKAPI_CALL vkCmdSetViewportWithCount(VkCommandBuffer commandBuffer, uint32_t viewportCount, const VkViewport *pViewports)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetViewportWithCount, device_impl);
+	trampoline(commandBuffer, viewportCount, pViewports);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_viewports(0, viewportCount, pViewports, true);
+
+#if RESHADE_ADDON
+	report_viewports(device_impl, commandBuffer, 0, viewportCount, pViewports, true);
 #endif
 }
 void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D *pScissors)
@@ -322,6 +371,8 @@ void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstSci
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetScissor, device_impl);
 	trampoline(commandBuffer, firstScissor, scissorCount, pScissors);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_scissors(firstScissor, scissorCount, pScissors, false);
 
 #if RESHADE_ADDON
 	if (!reshade::has_addon_event<reshade::addon_event::bind_scissor_rects>())
@@ -342,12 +393,104 @@ void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstSci
 #endif
 }
 
+#if RESHADE_ADDON >= 2
+static void report_dynamic_state(reshade::vulkan::device_impl *device_impl, VkCommandBuffer commandBuffer, reshade::api::dynamic_state state, uint32_t value)
+{
+	if (!reshade::has_addon_event<reshade::addon_event::bind_pipeline_states>())
+		return;
+
+	reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
+
+	reshade::invoke_addon_event<reshade::addon_event::bind_pipeline_states>(cmd_impl, 1, &state, &value);
+}
+#endif
+
+void VKAPI_CALL vkCmdSetDepthTestEnable(VkCommandBuffer commandBuffer, VkBool32 depthTestEnable)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetDepthTestEnable, device_impl);
+	trampoline(commandBuffer, depthTestEnable);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set(state->depth_test, state->depth_tested, depthTestEnable);
+
+#if RESHADE_ADDON >= 2
+	report_dynamic_state(device_impl, commandBuffer, reshade::api::dynamic_state::depth_enable, depthTestEnable);
+#endif
+}
+
+void VKAPI_CALL vkCmdSetStencilTestEnable(VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetStencilTestEnable, device_impl);
+	trampoline(commandBuffer, stencilTestEnable);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set(state->stencil_test, state->stencil_tested, stencilTestEnable);
+
+#if RESHADE_ADDON >= 2
+	report_dynamic_state(device_impl, commandBuffer, reshade::api::dynamic_state::stencil_enable, stencilTestEnable);
+#endif
+}
+void VKAPI_CALL vkCmdSetStencilOp(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp, VkCompareOp compareOp)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetStencilOp, device_impl);
+	trampoline(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_stencil_op(faceMask, failOp, passOp, depthFailOp, compareOp);
+
+#if RESHADE_ADDON >= 2
+	if (!reshade::has_addon_event<reshade::addon_event::bind_pipeline_states>())
+		return;
+
+	auto *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
+	const reshade::api::dynamic_state states[8] = {
+		reshade::api::dynamic_state::front_stencil_fail_op, reshade::api::dynamic_state::front_stencil_pass_op, reshade::api::dynamic_state::front_stencil_depth_fail_op, reshade::api::dynamic_state::front_stencil_func,
+		reshade::api::dynamic_state::back_stencil_fail_op, reshade::api::dynamic_state::back_stencil_pass_op, reshade::api::dynamic_state::back_stencil_depth_fail_op, reshade::api::dynamic_state::back_stencil_func };
+	const uint32_t face[4] = {
+		static_cast<uint32_t>(reshade::vulkan::convert_stencil_op(failOp)), static_cast<uint32_t>(reshade::vulkan::convert_stencil_op(passOp)),
+		static_cast<uint32_t>(reshade::vulkan::convert_stencil_op(depthFailOp)), static_cast<uint32_t>(reshade::vulkan::convert_compare_op(compareOp)) };
+	const uint32_t values[8] = { face[0], face[1], face[2], face[3], face[0], face[1], face[2], face[3] };
+	if ((faceMask & VK_STENCIL_FACE_FRONT_BIT) != 0)
+		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline_states>(cmd_impl, 4, states, values);
+	if ((faceMask & VK_STENCIL_FACE_BACK_BIT) != 0)
+		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline_states>(cmd_impl, 4, states + 4, values);
+#endif
+}
+
+void VKAPI_CALL vkCmdSetDepthWriteEnable(VkCommandBuffer commandBuffer, VkBool32 depthWriteEnable)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetDepthWriteEnable, device_impl);
+	trampoline(commandBuffer, depthWriteEnable);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set(state->depth_write, state->depth_written, depthWriteEnable);
+
+#if RESHADE_ADDON >= 2
+	report_dynamic_state(device_impl, commandBuffer, reshade::api::dynamic_state::depth_write_mask, depthWriteEnable);
+#endif
+}
+
+void VKAPI_CALL vkCmdSetDepthCompareOp(VkCommandBuffer commandBuffer, VkCompareOp depthCompareOp)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetDepthCompareOp, device_impl);
+	trampoline(commandBuffer, depthCompareOp);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set(state->depth_compare, state->depth_compare_op, depthCompareOp);
+
+#if RESHADE_ADDON >= 2
+	report_dynamic_state(device_impl, commandBuffer, reshade::api::dynamic_state::depth_func, static_cast<uint32_t>(reshade::vulkan::convert_compare_op(depthCompareOp)));
+#endif
+}
+
 void VKAPI_CALL vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp, float depthBiasSlopeFactor)
 {
 	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetDepthBias, device_impl);
 	trampoline(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_depth_bias(depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
 
 #if RESHADE_ADDON >= 2
 	if (!reshade::has_addon_event<reshade::addon_event::bind_pipeline_states>())
@@ -392,6 +535,8 @@ void VKAPI_CALL vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkSten
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetStencilCompareMask, device_impl);
 	trampoline(commandBuffer, faceMask, compareMask);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_stencil(state->stencil_compare_mask, faceMask, &reshade::vulkan::application_state::stencil_face::compare_mask, compareMask);
 
 #if RESHADE_ADDON >= 2
 	if (!reshade::has_addon_event<reshade::addon_event::bind_pipeline_states>())
@@ -411,6 +556,8 @@ void VKAPI_CALL vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkStenci
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetStencilWriteMask, device_impl);
 	trampoline(commandBuffer, faceMask, writeMask);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_stencil(state->stencil_write_mask, faceMask, &reshade::vulkan::application_state::stencil_face::write_mask, writeMask);
 
 #if RESHADE_ADDON >= 2
 	if (!reshade::has_addon_event<reshade::addon_event::bind_pipeline_states>())
@@ -430,6 +577,8 @@ void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer commandBuffer, VkStenci
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdSetStencilReference, device_impl);
 	trampoline(commandBuffer, faceMask, reference);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_stencil(state->stencil_reference, faceMask, &reshade::vulkan::application_state::stencil_face::reference, reference);
 
 #if RESHADE_ADDON >= 2
 	if (!reshade::has_addon_event<reshade::addon_event::bind_pipeline_states>())
@@ -490,6 +639,8 @@ void VKAPI_CALL vkCmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t f
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdBindVertexBuffers, device_impl);
 	trampoline(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_vertex_buffers(firstBinding, bindingCount, pBuffers, pOffsets, nullptr, nullptr);
 
 #if RESHADE_ADDON >= 2
 	if (!reshade::has_addon_event<reshade::addon_event::bind_vertex_buffers>())
@@ -813,38 +964,32 @@ void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage imag
 
 #if RESHADE_ADDON
 	if (reshade::has_addon_event<reshade::addon_event::clear_render_target_view>())
+	if (const VkImageView default_view = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_IMAGE>(image)->default_view)
 	{
 		reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
 
-		VkImageMemoryBarrier transition { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-		transition.oldLayout = imageLayout;
-		transition.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		transition.image = image;
-		transition.subresourceRange.baseMipLevel = std::numeric_limits<uint32_t>::max();
-		transition.subresourceRange.baseArrayLayer = std::numeric_limits<uint32_t>::max();
-
+		temp_mem<VkImageMemoryBarrier> transitions(rangeCount);
 		for (uint32_t i = 0; i < rangeCount; ++i)
 		{
-			transition.subresourceRange.aspectMask |= pRanges[i].aspectMask;
-			transition.subresourceRange.baseMipLevel = std::min(transition.subresourceRange.baseMipLevel, pRanges[i].baseMipLevel);
-			transition.subresourceRange.levelCount = std::max(transition.subresourceRange.levelCount, pRanges[i].levelCount);
-			transition.subresourceRange.baseArrayLayer = std::min(transition.subresourceRange.baseArrayLayer, pRanges[i].baseArrayLayer);
-			transition.subresourceRange.layerCount = std::max(transition.subresourceRange.layerCount, pRanges[i].layerCount);
+			VkImageMemoryBarrier &transition = transitions[i];
+			transition = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+			transition.oldLayout = imageLayout;
+			transition.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			transition.image = image;
+			transition.subresourceRange = pRanges[i];
 		}
 
 		// The 'clear_render_target_view' event assumes the resource to be in 'resource_usage::render_target' state, so need to transition here
-		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &transition);
-
-		const VkImageView default_view = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_IMAGE>(image)->default_view;
-		assert(default_view != VK_NULL_HANDLE); // A default view is created for every image that can potentially be cleared, see 'create_default_view' in vulkan_hooks_device.cpp
+		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, rangeCount, transitions.p);
 
 		const bool skip = reshade::invoke_addon_event<reshade::addon_event::clear_render_target_view>(cmd_impl, reshade::api::resource_view { (uint64_t)default_view }, pColor->float32, 0, nullptr);
 
 		// Revert back to previous state
-		std::swap(transition.oldLayout, transition.newLayout);
-		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &transition);
+		for (uint32_t i = 0; i < rangeCount; ++i)
+			std::swap(transitions[i].oldLayout, transitions[i].newLayout);
+		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, rangeCount, transitions.p);
 
 		if (skip)
 			return;
@@ -860,43 +1005,56 @@ void VKAPI_CALL vkCmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkIma
 
 #if RESHADE_ADDON
 	if (reshade::has_addon_event<reshade::addon_event::clear_depth_stencil_view>())
+	if (const VkImageView default_view = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_IMAGE>(image)->default_view)
 	{
 		reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
 
-		VkImageMemoryBarrier transition { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-		transition.oldLayout = imageLayout;
-		transition.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-		transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		transition.image = image;
-		transition.subresourceRange.baseMipLevel = std::numeric_limits<uint32_t>::max();
-		transition.subresourceRange.baseArrayLayer = std::numeric_limits<uint32_t>::max();
-
+		VkImageAspectFlags aspect_mask = 0;
+		uint32_t num_transitions = 0;
+		temp_mem<VkImageMemoryBarrier> transitions(rangeCount);
 		for (uint32_t i = 0; i < rangeCount; ++i)
 		{
-			transition.subresourceRange.aspectMask |= pRanges[i].aspectMask;
-			transition.subresourceRange.baseMipLevel = std::min(transition.subresourceRange.baseMipLevel, pRanges[i].baseMipLevel);
-			transition.subresourceRange.levelCount = std::max(transition.subresourceRange.levelCount, pRanges[i].levelCount);
-			transition.subresourceRange.baseArrayLayer = std::min(transition.subresourceRange.baseArrayLayer, pRanges[i].baseArrayLayer);
-			transition.subresourceRange.layerCount = std::max(transition.subresourceRange.layerCount, pRanges[i].layerCount);
+			aspect_mask |= pRanges[i].aspectMask;
+
+			// Depth and stencil aspect of the same subresources may be specified in separate ranges, but have to be transitioned together without the 'separateDepthStencilLayouts' feature
+			const auto existing_transition = std::find_if(transitions.p, transitions.p + num_transitions,
+				[&range = pRanges[i]](const VkImageMemoryBarrier &transition) {
+					return
+						transition.subresourceRange.baseMipLevel == range.baseMipLevel &&
+						transition.subresourceRange.levelCount == range.levelCount &&
+						transition.subresourceRange.baseArrayLayer == range.baseArrayLayer &&
+						transition.subresourceRange.layerCount == range.layerCount;
+				});
+			if (existing_transition != transitions.p + num_transitions)
+			{
+				existing_transition->subresourceRange.aspectMask |= pRanges[i].aspectMask;
+				continue;
+			}
+
+			VkImageMemoryBarrier &transition = transitions[num_transitions++];
+			transition = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+			transition.oldLayout = imageLayout;
+			transition.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+			transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			transition.image = image;
+			transition.subresourceRange = pRanges[i];
 		}
 
 		// The 'clear_depth_stencil_view' event assumes the resource to be in 'resource_usage::depth_stencil' state, so need to transition here
-		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &transition);
-
-		const VkImageView default_view = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_IMAGE>(image)->default_view;
-		assert(default_view != VK_NULL_HANDLE); // A default view is created for every image that can potentially be cleared, see 'create_default_view' in vulkan_hooks_device.cpp
+		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, num_transitions, transitions.p);
 
 		const bool skip = reshade::invoke_addon_event<reshade::addon_event::clear_depth_stencil_view>(
 			cmd_impl,
 			reshade::api::resource_view { (uint64_t)default_view },
-			transition.subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT ? &pDepthStencil->depth : nullptr,
-			transition.subresourceRange.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT ? reinterpret_cast<const uint8_t *>(&pDepthStencil->stencil) : nullptr,
+			aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT ? &pDepthStencil->depth : nullptr,
+			aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT ? reinterpret_cast<const uint8_t *>(&pDepthStencil->stencil) : nullptr,
 			0, nullptr);
 
 		// Revert back to previous state
-		std::swap(transition.oldLayout, transition.newLayout);
-		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &transition);
+		for (uint32_t i = 0; i < num_transitions; ++i)
+			std::swap(transitions[i].oldLayout, transitions[i].newLayout);
+		device_impl->_dispatch_table.CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, num_transitions, transitions.p);
 
 		if (skip)
 			return;
@@ -934,10 +1092,10 @@ void VKAPI_CALL vkCmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t at
 
 			if (clear_attachment.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
 			{
-				assert(clear_attachment.colorAttachment < 8);
-				assert(cmd_impl->current_color_attachments[clear_attachment.colorAttachment] != VK_NULL_HANDLE);
-
-				if (reshade::invoke_addon_event<reshade::addon_event::clear_render_target_view>(
+				// Attachment may be unused or unknown at this point
+				if (clear_attachment.colorAttachment < 8 &&
+					cmd_impl->current_color_attachments[clear_attachment.colorAttachment] != VK_NULL_HANDLE &&
+					reshade::invoke_addon_event<reshade::addon_event::clear_render_target_view>(
 						cmd_impl,
 						reshade::api::resource_view { (uint64_t)cmd_impl->current_color_attachments[clear_attachment.colorAttachment] },
 						clear_attachment.clearValue.color.float32,
@@ -946,9 +1104,8 @@ void VKAPI_CALL vkCmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t at
 			}
 			else if (clear_attachment.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
 			{
-				assert(cmd_impl->current_depth_stencil_attachment != VK_NULL_HANDLE);
-
-				if (reshade::invoke_addon_event<reshade::addon_event::clear_depth_stencil_view>(
+				if (cmd_impl->current_depth_stencil_attachment != VK_NULL_HANDLE &&
+					reshade::invoke_addon_event<reshade::addon_event::clear_depth_stencil_view>(
 						cmd_impl,
 						reshade::api::resource_view { (uint64_t)cmd_impl->current_depth_stencil_attachment },
 						clear_attachment.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT ? &clear_attachment.clearValue.depthStencil.depth : nullptr,
@@ -1234,6 +1391,7 @@ void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer commandBuffer)
 	cmd_impl->current_subpass = std::numeric_limits<uint32_t>::max();
 	cmd_impl->current_render_pass = VK_NULL_HANDLE;
 	cmd_impl->current_framebuffer = VK_NULL_HANDLE;
+	cmd_impl->current_imageless_attachments.clear();
 
 	std::memset(cmd_impl->current_color_attachments, 0, sizeof(cmd_impl->current_color_attachments));
 	cmd_impl->current_depth_stencil_attachment = VK_NULL_HANDLE;
@@ -1376,6 +1534,7 @@ void VKAPI_CALL vkCmdEndRenderPass2(VkCommandBuffer commandBuffer, const VkSubpa
 	cmd_impl->current_subpass = std::numeric_limits<uint32_t>::max();
 	cmd_impl->current_render_pass = VK_NULL_HANDLE;
 	cmd_impl->current_framebuffer = VK_NULL_HANDLE;
+	cmd_impl->current_imageless_attachments.clear();
 
 	std::memset(cmd_impl->current_color_attachments, 0, sizeof(cmd_impl->current_color_attachments));
 	cmd_impl->current_depth_stencil_attachment = VK_NULL_HANDLE;
@@ -1756,12 +1915,13 @@ void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer commandBuffer, const VkRende
 	for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount && i < 8; ++i)
 		cmd_impl->current_color_attachments[i] = pRenderingInfo->pColorAttachments[i].imageView;
 
-	if (pRenderingInfo->pDepthAttachment != nullptr)
+	if (pRenderingInfo->pDepthAttachment != nullptr && pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE)
 		cmd_impl->current_depth_stencil_attachment = pRenderingInfo->pDepthAttachment->imageView;
-	else if (pRenderingInfo->pStencilAttachment != nullptr)
+	else if (pRenderingInfo->pStencilAttachment != nullptr && pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE)
 		cmd_impl->current_depth_stencil_attachment = pRenderingInfo->pStencilAttachment->imageView;
 
 	cmd_impl->_is_in_render_pass = 3;
+	reshade::vulkan::record_rendering(cmd_impl, *pRenderingInfo);
 
 	temp_mem<reshade::api::render_pass_render_target_desc, 8> rts(pRenderingInfo->colorAttachmentCount);
 	for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i)
@@ -1816,6 +1976,42 @@ void VKAPI_CALL vkCmdEndRendering(VkCommandBuffer commandBuffer)
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdEndRendering, device_impl);
 	trampoline(commandBuffer);
 }
+#if VK_KHR_maintenance10
+void VKAPI_CALL vkCmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderingEndInfoKHR *pRenderingEndInfo)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+
+#if RESHADE_ADDON
+	const auto cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
+
+	assert(cmd_impl->_is_in_render_pass == 3 || cmd_impl->_is_in_render_pass & 0x80);
+
+	const bool skip_end_render_pass = reshade::invoke_addon_event<reshade::addon_event::end_render_pass>(cmd_impl);
+
+	std::memset(cmd_impl->current_color_attachments, 0, sizeof(cmd_impl->current_color_attachments));
+	cmd_impl->current_depth_stencil_attachment = VK_NULL_HANDLE;
+
+	if (skip_end_render_pass)
+	{
+		assert(!cmd_impl->_is_in_render_pass);
+		return;
+	}
+	if (cmd_impl->_is_in_render_pass & 0x80)
+	{
+		// Render pass was overridden by an add-on, so need to end it the same way
+		cmd_impl->end_render_pass();
+		return;
+	}
+	else
+	{
+		cmd_impl->_is_in_render_pass = 0;
+	}
+#endif
+
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdEndRendering2KHR, device_impl);
+	trampoline(commandBuffer, pRenderingEndInfo);
+}
+#endif
 
 void VKAPI_CALL vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes, const VkDeviceSize *pStrides)
 {
@@ -1823,6 +2019,8 @@ void VKAPI_CALL vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t 
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdBindVertexBuffers2, device_impl);
 	trampoline(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+	if (const auto state = reshade::vulkan::get_recorded_state(device_impl, commandBuffer))
+		state->set_vertex_buffers(firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
 
 #if RESHADE_ADDON >= 2
 	if (!reshade::has_addon_event<reshade::addon_event::bind_vertex_buffers>())
@@ -1831,36 +2029,26 @@ void VKAPI_CALL vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t 
 	reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
 
 	temp_mem<uint32_t> strides_32(bindingCount);
-	for (uint32_t i = 0; i < bindingCount; ++i)
+	for (uint32_t i = 0; i < bindingCount && pStrides != nullptr; ++i)
 	{
 		assert(pStrides[i] <= std::numeric_limits<uint32_t>::max());
 		strides_32[i] = static_cast<uint32_t>(pStrides[i]);
 	}
 
 	reshade::invoke_addon_event<reshade::addon_event::bind_vertex_buffers>(
-		cmd_impl, firstBinding, bindingCount, reinterpret_cast<const reshade::api::resource *>(pBuffers), pOffsets, strides_32.p);
+		cmd_impl, firstBinding, bindingCount, reinterpret_cast<const reshade::api::resource *>(pBuffers), pOffsets, pStrides != nullptr ? strides_32.p : nullptr);
 #endif
 }
 
-void VKAPI_CALL vkCmdPushDescriptorSet(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites)
-{
-	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
-
-	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdPushDescriptorSet, device_impl);
-	trampoline(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites);
-
 #if RESHADE_ADDON >= 2
-	if (!reshade::has_addon_event<reshade::addon_event::push_descriptors>())
-		return;
-
+static void report_push_descriptors(reshade::vulkan::device_impl *device_impl, VkCommandBuffer commandBuffer, reshade::api::shader_stage shader_stages, VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites)
+{
 	reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
 
 	uint32_t max_descriptors = 0;
 	for (uint32_t i = 0; i < descriptorWriteCount; ++i)
 		max_descriptors = std::max(max_descriptors, pDescriptorWrites[i].descriptorCount);
 	temp_mem<uint64_t> descriptors(max_descriptors * 2);
-
-	const auto shader_stages = reshade::vulkan::convert_shader_stages(pipelineBindPoint);
 
 	for (uint32_t i = 0, j = 0; i < descriptorWriteCount; ++i, j = 0)
 	{
@@ -1927,6 +2115,54 @@ void VKAPI_CALL vkCmdPushDescriptorSet(VkCommandBuffer commandBuffer, VkPipeline
 			set,
 			update);
 	}
+}
+#endif
+
+void VKAPI_CALL vkCmdPushDescriptorSet(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdPushDescriptorSet, device_impl);
+	trampoline(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites);
+
+#if RESHADE_ADDON >= 2
+	if (reshade::has_addon_event<reshade::addon_event::push_descriptors>())
+		report_push_descriptors(device_impl, commandBuffer, reshade::vulkan::convert_shader_stages(pipelineBindPoint), layout, set, descriptorWriteCount, pDescriptorWrites);
+#endif
+}
+void VKAPI_CALL vkCmdPushDescriptorSet2(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdPushDescriptorSet2, device_impl);
+	trampoline(commandBuffer, pPushDescriptorSetInfo);
+
+#if RESHADE_ADDON >= 2
+	if (reshade::has_addon_event<reshade::addon_event::push_descriptors>())
+		report_push_descriptors(device_impl, commandBuffer, static_cast<reshade::api::shader_stage>(pPushDescriptorSetInfo->stageFlags), pPushDescriptorSetInfo->layout,
+			pPushDescriptorSetInfo->set, pPushDescriptorSetInfo->descriptorWriteCount, pPushDescriptorSetInfo->pDescriptorWrites);
+#endif
+}
+void VKAPI_CALL vkCmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
+{
+	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(commandBuffer));
+
+	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdBindDescriptorSets2, device_impl);
+	trampoline(commandBuffer, pBindDescriptorSetsInfo);
+
+#if RESHADE_ADDON >= 2
+	if (!reshade::has_addon_event<reshade::addon_event::bind_descriptor_tables>())
+		return;
+
+	reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
+
+	reshade::invoke_addon_event<reshade::addon_event::bind_descriptor_tables>(
+		cmd_impl,
+		static_cast<reshade::api::shader_stage>(pBindDescriptorSetsInfo->stageFlags),
+		reshade::api::pipeline_layout { (uint64_t)pBindDescriptorSetsInfo->layout },
+		pBindDescriptorSetsInfo->firstSet, pBindDescriptorSetsInfo->descriptorSetCount,
+		reinterpret_cast<const reshade::api::descriptor_table *>(pBindDescriptorSetsInfo->pDescriptorSets),
+		pBindDescriptorSetsInfo->dynamicOffsetCount, pBindDescriptorSetsInfo->pDynamicOffsets);
 #endif
 }
 void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate(VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate, VkPipelineLayout layout, uint32_t set, const void *pData)
@@ -1947,11 +2183,11 @@ void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate(VkCommandBuffer commandBuffer
 	uint32_t max_descriptors = 0;
 	for (const VkDescriptorUpdateTemplateEntry &entry : template_data->entries)
 		max_descriptors = std::max(max_descriptors, entry.descriptorCount);
-	temp_mem<uint64_t> descriptors(max_descriptors * 2);
+	temp_mem<uint64_t> descriptors(max_descriptors * 3);
 
 	const auto shader_stages = reshade::vulkan::convert_shader_stages(template_data->bind_point);
 
-	for (uint32_t i = 0, j = 0; i < static_cast<uint32_t>(template_data->entries.size()); ++i, j = 0)
+	for (uint32_t i = 0; i < static_cast<uint32_t>(template_data->entries.size()); ++i)
 	{
 		const VkDescriptorUpdateTemplateEntry &entry = template_data->entries[i];
 
@@ -1963,38 +2199,51 @@ void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate(VkCommandBuffer commandBuffer
 		update.type = reshade::vulkan::convert_descriptor_type(entry.descriptorType);
 		update.descriptors = descriptors.p;
 
-		const void *const base = static_cast<const uint8_t *>(pData) + entry.offset;
+		const uint8_t *const base = static_cast<const uint8_t *>(pData) + entry.offset;
 
 		switch (entry.descriptorType)
 		{
 		case VK_DESCRIPTOR_TYPE_SAMPLER:
-			for (uint32_t k = 0; k < entry.descriptorCount; ++k, ++j)
-				descriptors[j] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].sampler;
+			for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+				descriptors[k] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->sampler;
 			break;
 		case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-			for (uint32_t k = 0; k < entry.descriptorCount; ++k, j += 2)
-				descriptors[j + 0] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].sampler,
-				descriptors[j + 1] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].imageView;
+			for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+				descriptors[k * 2 + 0] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->sampler,
+				descriptors[k * 2 + 1] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->imageView;
 			break;
 		case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
 		case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-			for (uint32_t k = 0; k < entry.descriptorCount; ++k, ++j)
-				descriptors[j] = (uint64_t)static_cast<const VkDescriptorImageInfo *>(base)[k].imageView;
+			for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+				descriptors[k] = (uint64_t)reinterpret_cast<const VkDescriptorImageInfo *>(base + static_cast<size_t>(k) * entry.stride)->imageView;
 			break;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
 		case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-			for (uint32_t k = 0; k < entry.descriptorCount; ++k, ++j)
-				descriptors[j] = (uint64_t)static_cast<const VkBufferView *>(base)[k];
+			for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+				descriptors[k] = (uint64_t)*reinterpret_cast<const VkBufferView *>(base + static_cast<size_t>(k) * entry.stride);
 			break;
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
 		case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
 		case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-			update.descriptors = static_cast<const VkDescriptorBufferInfo *>(base);
+			// Can reference application data directly if it is tightly packed
+			if (entry.stride == sizeof(VkDescriptorBufferInfo) || entry.descriptorCount <= 1)
+			{
+				update.descriptors = base;
+				break;
+			}
+			for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+				std::memcpy(descriptors.p + k * 3, base + static_cast<size_t>(k) * entry.stride, sizeof(VkDescriptorBufferInfo));
 			break;
 #if VK_KHR_acceleration_structure
 		case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
-			update.descriptors = static_cast<const VkAccelerationStructureKHR *>(base);
+			if (entry.stride == sizeof(VkAccelerationStructureKHR) || entry.descriptorCount <= 1)
+			{
+				update.descriptors = base;
+				break;
+			}
+			for (uint32_t k = 0; k < entry.descriptorCount; ++k)
+				descriptors[k] = (uint64_t)*reinterpret_cast<const VkAccelerationStructureKHR *>(base + static_cast<size_t>(k) * entry.stride);
 			break;
 #endif
 		default:
@@ -2079,8 +2328,12 @@ void VKAPI_CALL vkCmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCo
 	reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
 
 	for (uint32_t i = 0; i < drawCount; ++i)
-		if (reshade::invoke_addon_event<reshade::addon_event::draw>(cmd_impl, pVertexInfo[i].vertexCount, instanceCount, pVertexInfo[i].firstVertex, firstInstance))
+	{
+		const VkMultiDrawInfoEXT *vertex_info = reinterpret_cast<const VkMultiDrawInfoEXT *>(reinterpret_cast<const uint8_t *>(pVertexInfo) + static_cast<size_t>(i) * stride);
+
+		if (reshade::invoke_addon_event<reshade::addon_event::draw>(cmd_impl, vertex_info->vertexCount, instanceCount, vertex_info->firstVertex, firstInstance))
 			return;
+	}
 #endif
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdDrawMultiEXT, device_impl);
@@ -2094,8 +2347,12 @@ void VKAPI_CALL vkCmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t
 	reshade::vulkan::command_list_impl *const cmd_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_COMMAND_BUFFER>(commandBuffer);
 
 	for (uint32_t i = 0; i < drawCount; ++i)
-		if (reshade::invoke_addon_event<reshade::addon_event::draw_indexed>(cmd_impl, pIndexInfo[i].indexCount, instanceCount, pIndexInfo[i].firstIndex, pVertexOffset != nullptr ? *pVertexOffset : pIndexInfo[i].vertexOffset, firstInstance))
+	{
+		const VkMultiDrawIndexedInfoEXT *index_info = reinterpret_cast<const VkMultiDrawIndexedInfoEXT *>(reinterpret_cast<const uint8_t *>(pIndexInfo) + static_cast<size_t>(i) * stride);
+
+		if (reshade::invoke_addon_event<reshade::addon_event::draw_indexed>(cmd_impl, index_info->indexCount, instanceCount, index_info->firstIndex, pVertexOffset != nullptr ? *pVertexOffset : index_info->vertexOffset, firstInstance))
 			return;
+	}
 #endif
 
 	RESHADE_VULKAN_GET_DEVICE_DISPATCH_PTR(CmdDrawMultiIndexedEXT, device_impl);
@@ -2209,18 +2466,14 @@ void VKAPI_CALL vkCmdTraceRaysKHR(VkCommandBuffer commandBuffer, const VkStrided
 
 	if (reshade::invoke_addon_event<reshade::addon_event::dispatch_rays>(
 			cmd_impl,
-			reshade::api::resource {},
 			pRaygenShaderBindingTable->deviceAddress,
 			pRaygenShaderBindingTable->size,
-			reshade::api::resource {},
 			pMissShaderBindingTable->deviceAddress,
 			pMissShaderBindingTable->size,
 			pMissShaderBindingTable->stride,
-			reshade::api::resource {},
 			pHitShaderBindingTable->deviceAddress,
 			pHitShaderBindingTable->size,
 			pHitShaderBindingTable->stride,
-			reshade::api::resource {},
 			pCallableShaderBindingTable->deviceAddress,
 			pCallableShaderBindingTable->size,
 			pCallableShaderBindingTable->stride,

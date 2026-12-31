@@ -7,6 +7,22 @@
 
 #include <filesystem>
 
+#ifndef _WIN32
+#include <cstdio>
+#include <ctime>
+#include <string>
+
+#define SH_DENYNO 0
+#define SH_DENYWR 0
+
+inline FILE *_wfsopen(const char *path, const wchar_t *mode, int)
+{
+	return fopen(path, std::string(mode, mode + std::char_traits<wchar_t>::length(mode)).c_str());
+}
+
+#define localtime_s(tm, time) localtime_r(time, tm)
+#endif
+
 namespace reshade::utils
 {
 	/// <summary>
@@ -23,4 +39,16 @@ namespace reshade::utils
 	/// Plays the specified audio file asynchronously.
 	/// </summary>
 	void play_sound_async(const std::filesystem::path &audio_file);
+
+#ifdef __linux__
+	/// <summary>
+	/// Gets the path to a system font that supports the characters of the specified language, or an empty path if the default font does.
+	/// </summary>
+	std::filesystem::path find_language_font(const std::string &language);
+#endif
+
+	/// <summary>
+	/// Checks whether the current keyboard layout is German.
+	/// </summary>
+	bool is_keyboard_layout_german();
 }

@@ -18,6 +18,7 @@
 			factory, dxgiDevice , d2dDevice); \
 		\
 		if (com_ptr<DXGIDevice> device_proxy; \
+			dxgiDevice && \
 			SUCCEEDED(dxgiDevice->QueryInterface(&device_proxy))) \
 			dxgiDevice = device_proxy->_orig; \
 		\
@@ -46,6 +47,7 @@ extern "C" HRESULT WINAPI D2D1CreateDevice(IDXGIDevice *dxgiDevice, CONST D2D1_C
 
 	// Get original DXGI device and pass that into D2D1 (since D2D1 does not work properly when a wrapped device is passed to it)
 	if (com_ptr<DXGIDevice> device_proxy;
+		dxgiDevice && \
 		SUCCEEDED(dxgiDevice->QueryInterface(&device_proxy)))
 		dxgiDevice = device_proxy->_orig;
 
@@ -77,7 +79,7 @@ extern "C" HRESULT WINAPI D2D1CreateFactory(D2D1_FACTORY_TYPE factoryType, REFII
 		return hr;
 	}
 
-	ID2D1Factory *const factory = static_cast<ID2D1Factory *>(*ppIFactory);
+	IUnknown *const factory = static_cast<IUnknown *>(*ppIFactory);
 
 	// Check for factory interface version support and install 'CreateDevice' hooks for existing ones
 	if (com_ptr<ID2D1Factory1> factory1;

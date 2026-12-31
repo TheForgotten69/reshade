@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "vulkan_application_state.hpp"
+
 namespace reshade::vulkan
 {
 	class device_impl;
@@ -41,7 +43,7 @@ namespace reshade::vulkan
 		void draw_indexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) final;
 		void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) final;
 		void dispatch_mesh(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) final;
-		void dispatch_rays(api::resource raygen, uint64_t raygen_offset, uint64_t raygen_size, api::resource miss, uint64_t miss_offset, uint64_t miss_size, uint64_t miss_stride, api::resource hit_group, uint64_t hit_group_offset, uint64_t hit_group_size, uint64_t hit_group_stride, api::resource callable, uint64_t callable_offset, uint64_t callable_size, uint64_t callable_stride, uint32_t width, uint32_t height, uint32_t depth) final;
+		void dispatch_rays(uint64_t raygen_gpu_address, uint64_t raygen_size, uint64_t miss_gpu_address, uint64_t miss_size, uint64_t miss_stride, uint64_t hit_group_gpu_address, uint64_t hit_group_size, uint64_t hit_group_stride, uint64_t callable_gpu_address, uint64_t callable_size, uint64_t callable_stride, uint32_t width, uint32_t height, uint32_t depth) final;
 		void draw_or_dispatch_indirect(api::indirect_command type, api::resource buffer, uint64_t offset, uint32_t draw_count, uint32_t stride) final;
 
 		void copy_resource(api::resource source, api::resource dest) final;
@@ -73,6 +75,8 @@ namespace reshade::vulkan
 		void end_debug_event() final;
 		void insert_debug_marker(const char *label, const float color[4]) final;
 
+		bool _viewports_with_count = false;
+
 	protected:
 		device_impl *const _device;
 
@@ -94,8 +98,12 @@ namespace reshade::vulkan
 		uint32_t current_subpass = std::numeric_limits<uint32_t>::max();
 		VkRenderPass current_render_pass = VK_NULL_HANDLE;
 		VkFramebuffer current_framebuffer = VK_NULL_HANDLE;
+		std::vector<VkImageView> current_imageless_attachments;
 		VkImageView current_color_attachments[8] = {};
 		VkImageView current_depth_stencil_attachment = VK_NULL_HANDLE;
+
+		application_state state;
+		application_rendering rendering;
 #endif
 	};
 }

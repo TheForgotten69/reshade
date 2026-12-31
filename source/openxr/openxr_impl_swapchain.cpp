@@ -97,6 +97,11 @@ void reshade::openxr::swapchain_impl::on_reset()
 	_swapchain_images = nullptr;
 	_swap_index = 0;
 }
+void reshade::openxr::swapchain_impl::on_reset(const std::vector<api::resource> *swapchain_images)
+{
+	if (_swapchain_images != nullptr && swapchain_images == _swapchain_images)
+		on_reset();
+}
 
 void reshade::openxr::swapchain_impl::on_present(uint32_t view_count, const api::resource *view_textures, const api::subresource_box *view_boxes, const uint32_t *view_layers, const std::vector<api::resource> *swapchain_images, uint32_t swap_index)
 {
@@ -189,7 +194,7 @@ void reshade::openxr::swapchain_impl::on_present(uint32_t view_count, const api:
 			cmd_list->barrier(view_textures[i], before_state, api::resource_usage::copy_source);
 
 			const api::subresource_box dest_box = get_view_subresource_box(i, view_count);
-			cmd_list->copy_texture_region(view_textures[i], view_layers[i], &view_boxes[i], _side_by_side_texture, 0, &dest_box, api::filter_mode::min_mag_mip_point);
+			cmd_list->copy_texture_region(view_textures[i], view_layers[i] * source_desc.texture.levels, &view_boxes[i], _side_by_side_texture, 0, &dest_box, api::filter_mode::min_mag_mip_point);
 		}
 
 		cmd_list->barrier(_side_by_side_texture, api::resource_usage::copy_dest, api::resource_usage::present);
@@ -207,7 +212,7 @@ void reshade::openxr::swapchain_impl::on_present(uint32_t view_count, const api:
 			cmd_list->barrier(view_textures[i], api::resource_usage::copy_source, api::resource_usage::copy_dest);
 
 			const api::subresource_box dest_box = get_view_subresource_box(i, view_count);
-			cmd_list->copy_texture_region(_side_by_side_texture, 0, &dest_box, view_textures[i], view_layers[i], &view_boxes[i], api::filter_mode::min_mag_mip_point);
+			cmd_list->copy_texture_region(_side_by_side_texture, 0, &dest_box, view_textures[i], view_layers[i] * source_desc.texture.levels, &view_boxes[i], api::filter_mode::min_mag_mip_point);
 
 			cmd_list->barrier(view_textures[i], api::resource_usage::copy_dest, before_state);
 		}

@@ -496,7 +496,7 @@ void reshade::d3d10::device_impl::dispatch_mesh(uint32_t, uint32_t, uint32_t)
 {
 	assert(false);
 }
-void reshade::d3d10::device_impl::dispatch_rays(api::resource, uint64_t, uint64_t, api::resource, uint64_t, uint64_t, uint64_t, api::resource, uint64_t, uint64_t, uint64_t, api::resource, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t)
+void reshade::d3d10::device_impl::dispatch_rays(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t)
 {
 	assert(false);
 }
@@ -519,7 +519,7 @@ void reshade::d3d10::device_impl::copy_buffer_region(api::resource src, uint64_t
 	{
 		D3D10_BUFFER_DESC desc;
 		reinterpret_cast<ID3D10Buffer *>(src.handle)->GetDesc(&desc);
-		size = desc.ByteWidth;
+		size = desc.ByteWidth - src_offset;
 	}
 
 	assert(src_offset <= std::numeric_limits<UINT>::max() && dst_offset <= std::numeric_limits<UINT>::max() && size <= std::numeric_limits<UINT>::max());

@@ -31,6 +31,8 @@ namespace ReShade.Setup
 		{
 			InitializeComponent();
 
+			appPage.PathBox.TextChanged += (sender2, e2) => NextButton.IsEnabled = !string.IsNullOrEmpty(appPage.FileName) && Path.GetExtension(appPage.FileName).Equals(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(appPage.FileName);
+
 			var assembly = Assembly.GetExecutingAssembly();
 			var productVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion;
 			Title = "ReShade Setup v" + productVersion;
@@ -47,9 +49,9 @@ namespace ReShade.Setup
 				ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12 | (SecurityProtocolType)0x3000 /* Tls13 */;
 			}
 
+			// Parse command line arguments
 			string[] args = Environment.GetCommandLineArgs().Skip(1).ToArray();
 
-			// Parse command line arguments
 			for (int i = 0; i < args.Length; i++)
 			{
 				if (args[i] == "--headless")
@@ -62,6 +64,17 @@ namespace ReShade.Setup
 				if (args[i] == "--elevated")
 				{
 					isElevated = true;
+					continue;
+				}
+
+				if (args[i] == "--install-layer")
+				{
+					currentOperation = InstallOperation.InstallLayer;
+					continue;
+				}
+				if (args[i] == "--uninstall-layer")
+				{
+					currentOperation = InstallOperation.UninstallLayer;
 					continue;
 				}
 
@@ -117,9 +130,6 @@ namespace ReShade.Setup
 					{
 						switch (args[++i])
 						{
-							case "finished":
-								currentOperation = InstallOperation.Finished;
-								break;
 							case "update":
 								currentOperation = InstallOperation.Update;
 								break;
@@ -129,7 +139,11 @@ namespace ReShade.Setup
 							case "uninstall":
 								currentOperation = InstallOperation.Uninstall;
 								break;
+							case "finished":
+								currentOperation = InstallOperation.Finished;
+								break;
 						}
+						continue;
 					}
 				}
 
@@ -138,6 +152,41 @@ namespace ReShade.Setup
 					currentInfo.targetPath = args[i];
 					currentInfo.targetName = Path.GetFileNameWithoutExtension(currentInfo.targetPath);
 				}
+				else
+				{
+					MessageBox.Show(this, Path.GetFileName(assembly.Location) + @" [options] <target executable>
+
+Options:
+  --headless
+      Hide window.
+  --install-layer
+      Install the ReShade Vulkan/OpenXR layer.
+  --uninstall-layer
+      Uninstall the ReShade Vulkan/OpenXR layer.
+  --api <value>
+      Specify the target API, can be:
+      d3d9, d3d10, d3d11, d3d12, dxgi, ddraw, opengl, vulkan, openxr
+  --state <value>
+      Override the installation step to start with, can be:
+      update, modify, uninstall", "Usage", MessageBoxButton.OK);
+
+					Close();
+					return;
+				}
+			}
+
+			if (currentOperation == InstallOperation.InstallLayer)
+			{
+				currentInfo.targetApi = Api.Vulkan;
+				currentInfo.targetOpenXR = true;
+
+				RunTaskWithExceptionHandling(InstallStep_InstallReShadeModule);
+				return;
+			}
+			if (currentOperation == InstallOperation.UninstallLayer)
+			{
+				RunTaskWithExceptionHandling(InstallStep_UninstallLayer);
+				return;
 			}
 
 			if (currentInfo.targetPath != null)
@@ -167,10 +216,6 @@ namespace ReShade.Setup
 			}
 			else
 			{
-				NextButton.IsEnabled = false;
-
-				appPage.PathBox.TextChanged += (sender2, e2) => NextButton.IsEnabled = !string.IsNullOrEmpty(appPage.FileName) && Path.GetExtension(appPage.FileName).Equals(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(appPage.FileName);
-
 				ResetStatus();
 
 #if RESHADE_ADDON
@@ -184,6 +229,9 @@ namespace ReShade.Setup
 		readonly bool isHeadless = false;
 		readonly bool isElevated = WindowsIdentity.GetCurrent().Owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
 		static readonly string commonPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ReShade");
+
+		// Proxy DLL names ReShade can be installed as, which are checked for conflicting installations
+		static readonly string[] moduleNames = { "d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "opengl32.dll" };
 
 		IniFile compatibilityIni;
 
@@ -204,10 +252,8 @@ namespace ReShade.Setup
 
 		static void MoveFiles(string sourcePath, string targetPath)
 		{
-			if (Directory.Exists(targetPath) == false)
-			{
-				Directory.CreateDirectory(targetPath);
-			}
+			// Does nothing if the directory already exists
+			Directory.CreateDirectory(targetPath);
 
 			foreach (string source in Directory.EnumerateFiles(sourcePath))
 			{
@@ -234,7 +280,7 @@ namespace ReShade.Setup
 		{
 			try
 			{
-				File.Create(Path.Combine(targetPath, Path.GetRandomFileName()), 1, FileOptions.DeleteOnClose);
+				File.Create(Path.Combine(targetPath, Path.GetRandomFileName()), 1, FileOptions.DeleteOnClose).Dispose();
 				return true;
 			}
 			catch
@@ -252,6 +298,23 @@ namespace ReShade.Setup
 				FileSecurity access = File.GetAccessControl(targetPath);
 				access.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User, FileSystemRights.Modify, AccessControlType.Allow));
 				File.SetAccessControl(targetPath, access);
+				return true;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+		static bool IsValidPath(string path)
+		{
+			if (string.IsNullOrEmpty(path) || path.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || path.IndexOf('*') >= 0)
+			{
+				return false;
+			}
+
+			try
+			{
+				Path.GetFullPath(path);
 				return true;
 			}
 			catch
@@ -289,26 +352,8 @@ namespace ReShade.Setup
 				return;
 			}
 
-			// Filter out invalid search paths (and those with remaining wildcards that were not handled above)
-			var validSearchPaths = searchPaths.Where(searchPath =>
-				{
-					if (searchPath.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || searchPath.IndexOf('*') >= 0)
-					{
-						return false;
-					}
-					try
-					{
-						Path.GetFullPath(searchPath);
-						return true;
-					}
-					catch
-					{
-						return false;
-					}
-				});
-
-			// Avoid adding duplicate search paths (relative or absolute)
-			if (validSearchPaths.Any(searchPath => Path.GetFullPath(searchPath) == Path.GetFullPath(newPath)))
+			// Avoid adding duplicate search paths (relative or absolute), ignoring invalid ones (and those with remaining wildcards that were not handled above)
+			if (searchPaths.Where(IsValidPath).Any(searchPath => Path.GetFullPath(searchPath) == Path.GetFullPath(newPath)))
 			{
 				return;
 			}
@@ -369,22 +414,7 @@ namespace ReShade.Setup
 				searchPaths = effectSearchPaths
 					.Where(searchPath => !string.IsNullOrWhiteSpace(searchPath))
 					.Select(searchPath => searchPath.EndsWith(wildcard) ? new KeyValuePair<string, bool>(searchPath.Remove(searchPath.Length - 1 - wildcard.Length), true) : new KeyValuePair<string, bool>(searchPath, false))
-					.Where(searchPath =>
-						{
-							if (searchPath.Key.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || searchPath.Key.IndexOf('*') >= 0)
-							{
-								return false;
-							}
-							try
-							{
-								Path.GetFullPath(searchPath.Key);
-								return true;
-							}
-							catch
-							{
-								return false;
-							}
-						})
+					.Where(searchPath => IsValidPath(searchPath.Key))
 					.Select(searchPath => new KeyValuePair<string, bool>(Path.GetFullPath(searchPath.Key), searchPath.Value))
 					.ToList();
 			}
@@ -398,6 +428,9 @@ namespace ReShade.Setup
 
 		void ResetStatus()
 		{
+			appPage.FileName = "Search";
+			NextButton.IsEnabled = false;
+
 			currentInfo = new InstallInfo();
 			currentOperation = InstallOperation.Install;
 
@@ -468,8 +501,18 @@ namespace ReShade.Setup
 			{
 				Verb = "runas",
 				FileName = Assembly.GetExecutingAssembly().Location,
-				Arguments = $"\"{currentInfo.targetPath}\" --elevated --left {Left} --top {Top}"
+				Arguments = $"--elevated --left {Left} --top {Top}"
 			};
+
+			if (isHeadless)
+			{
+				startInfo.Arguments += " --headless";
+			}
+
+			if (!string.IsNullOrEmpty(currentInfo.targetPath))
+			{
+				startInfo.Arguments += $" \"{currentInfo.targetPath}\"";
+			}
 
 			switch (currentInfo.targetApi)
 			{
@@ -506,8 +549,8 @@ namespace ReShade.Setup
 
 			switch (currentOperation)
 			{
-				case InstallOperation.Finished:
-					startInfo.Arguments += " --state finished";
+				case InstallOperation.InstallLayer:
+					startInfo.Arguments += " --install-layer";
 					break;
 				case InstallOperation.Update:
 					startInfo.Arguments += " --state update";
@@ -517,6 +560,12 @@ namespace ReShade.Setup
 					break;
 				case InstallOperation.Uninstall:
 					startInfo.Arguments += " --state uninstall";
+					break;
+				case InstallOperation.UninstallLayer:
+					startInfo.Arguments += " --uninstall-layer";
+					break;
+				case InstallOperation.Finished:
+					startInfo.Arguments += " --state finished";
 					break;
 			}
 
@@ -568,21 +617,13 @@ namespace ReShade.Setup
 
 					string latestVersion = data.Substring(tagBeg, tagEnd - tagBeg);
 
-					if (new Version(latestVersion) > new Version(currentVersion))
+					if (Version.TryParse(latestVersion, out Version latest) && Version.TryParse(currentVersion, out Version current) && latest > current)
 					{
 						MessageBox.Show(this, "This build of ReShade is outdated. A newer version (v" + latestVersion + ") can be downloaded from https://reshade.me.", "Update", MessageBoxButton.OK, MessageBoxImage.Information);
 					}
 				};
 
-				try
-				{
-
-					client.DownloadStringAsync(new Uri("https://api.github.com/repos/crosire/reshade/tags"));
-				}
-				catch (WebException)
-				{
-					// Ignore if update check failed
-				}
+				client.DownloadStringAsync(new Uri("https://api.github.com/repos/crosire/reshade/tags"));
 			}
 		}
 
@@ -662,10 +703,8 @@ namespace ReShade.Setup
 			if (compatibilityIni?.GetString(executableName, "Banned") == "1")
 			{
 				// Automatically uninstall ReShade from banned applications
-				foreach (string conflictingModuleName in new[] { "d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "opengl32.dll" })
+				foreach (string conflictingModulePath in moduleNames.Select(moduleName => Path.Combine(basePath, moduleName)))
 				{
-					string conflictingModulePath = Path.Combine(basePath, conflictingModuleName);
-
 					try
 					{
 						if (GetModuleProductName(conflictingModulePath) == "ReShade")
@@ -924,7 +963,7 @@ namespace ReShade.Setup
 				{
 					if (GetModuleProductName(currentInfo.modulePath) == "ReShade")
 					{
-						if (isHeadless)
+						if (isHeadless || File.GetAttributes(currentInfo.modulePath).HasFlag(FileAttributes.ReparsePoint))
 						{
 							UpdateStatusAndFinish(false, "Existing ReShade installation found. Please uninstall it first.");
 							return;
@@ -943,13 +982,13 @@ namespace ReShade.Setup
 				}
 			}
 
-			foreach (string conflictingModuleName in new[] { "d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "opengl32.dll" })
+			foreach (string conflictingModuleName in moduleNames)
 			{
 				string conflictingModulePath = Path.Combine(basePath, conflictingModuleName);
 
 				if (currentOperation == InstallOperation.Install && GetModuleProductName(conflictingModulePath) == "ReShade")
 				{
-					if (isHeadless)
+					if (isHeadless || File.GetAttributes(conflictingModulePath).HasFlag(FileAttributes.ReparsePoint))
 					{
 						UpdateStatusAndFinish(false, "Existing ReShade installation for another API found.\nMultiple simultaneous ReShade installations are not supported. Please uninstall the existing one first.");
 					}
@@ -1017,27 +1056,6 @@ namespace ReShade.Setup
 				return;
 			}
 
-			string basePath = Path.GetDirectoryName(currentInfo.configPath);
-
-			// Delete any existing and conflicting ReShade installations first
-			foreach (string conflictingModuleName in new[] { "d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "opengl32.dll" })
-			{
-				string conflictingModulePath = Path.Combine(basePath, conflictingModuleName);
-
-				try
-				{
-					if (GetModuleProductName(conflictingModulePath) == "ReShade")
-					{
-						File.Delete(conflictingModulePath);
-					}
-				}
-				catch (SystemException)
-				{
-					// Ignore errors
-					continue;
-				}
-			}
-
 			if (currentInfo.targetApi == Api.Vulkan || currentInfo.targetOpenXR)
 			{
 				if (!isElevated)
@@ -1046,7 +1064,7 @@ namespace ReShade.Setup
 					{
 						if (!RestartWithElevatedPrivileges())
 						{
-							UpdateStatusAndFinish(false, "Failed to acquire elevated privileges to install Vulkan layer.");
+							UpdateStatusAndFinish(false, "Failed to acquire elevated privileges to install Vulkan/OpenXR layer.");
 						}
 					});
 					return;
@@ -1054,10 +1072,7 @@ namespace ReShade.Setup
 
 				try
 				{
-					if (!Directory.Exists(commonPath))
-					{
-						Directory.CreateDirectory(commonPath);
-					}
+					Directory.CreateDirectory(commonPath);
 
 					// Make sure the DLLs will have permissions set up for 'ALL_APPLICATION_PACKAGES', so that loading the layer won't fail in UWP apps
 					var sid = new SecurityIdentifier("S-1-15-2-1");
@@ -1065,76 +1080,18 @@ namespace ReShade.Setup
 					DirectorySecurity access = Directory.GetAccessControl(commonPath);
 					access.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
 					Directory.SetAccessControl(commonPath, access);
-				}
-				catch (SystemException ex)
-				{
-					UpdateStatusAndFinish(false, "Failed to create installation directory:\n" + ex.Message);
-					return;
-				}
 
-				try
-				{
-					string commonPathLocal = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReShade");
-					string appConfigPath = Path.Combine(commonPath, "ReShadeApps.ini");
-					string appConfigPathLocal = Path.Combine(commonPathLocal, "ReShadeApps.ini");
+					foreach (string layerModuleName in new[] { "ReShade32", "ReShade64" })
+					{
+						string layerModulePath = Path.Combine(commonPath, layerModuleName + ".dll");
 
-					// Try to migrate previous ReShade installation
-					if (!File.Exists(appConfigPath) && File.Exists(appConfigPathLocal))
-					{
-						File.Move(appConfigPathLocal, appConfigPath);
-					}
-
-					// Unregister any layers from previous ReShade installations
-					using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Khronos\Vulkan\ExplicitLayers", true))
-					{
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade32", "ReShade32.json"), false);
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade64", "ReShade64.json"), false);
-					}
-					using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Khronos\Vulkan\ImplicitLayers", true))
-					{
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade.json"), false);
-						key.DeleteValue(Path.Combine(commonPathLocal, "VkLayer_override.json"), false);
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade32_vk_override_layer.json"), false);
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade64_vk_override_layer.json"), false);
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade32", "ReShade32.json"), false);
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade64", "ReShade64.json"), false);
-					}
-					using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"Software\Khronos\Vulkan\ImplicitLayers", true))
-					{
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade32", "ReShade32.json"), false);
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade64", "ReShade64.json"), false);
-					}
-					using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"Software\Wow6432Node\Khronos\Vulkan\ImplicitLayers", true))
-					{
-						key.DeleteValue(Path.Combine(commonPathLocal, "ReShade32", "ReShade32.json"), false);
-					}
-				}
-				catch (SystemException)
-				{
-					// Ignore errors
-				}
-
-				foreach (string layerModuleName in new[] { "ReShade32", "ReShade64" })
-				{
-					string layerModulePath = Path.Combine(commonPath, layerModuleName + ".dll");
-
-					try
-					{
 						ZipArchiveEntry module = zip.GetEntry(Path.GetFileName(layerModulePath)) ?? throw new FileFormatException("Setup archive is missing ReShade DLL file.");
 						module.ExtractToFile(layerModulePath, true);
-					}
-					catch (SystemException ex)
-					{
-						UpdateStatusAndFinish(false, "Failed to install " + Path.GetFileName(layerModulePath) + ":\n" + ex.Message);
-						return;
-					}
 
-					if (currentInfo.targetApi == Api.Vulkan)
-					{
-						string layerManifestPath = Path.Combine(commonPath, layerModuleName + ".json");
-
-						try
+						if (currentInfo.targetApi == Api.Vulkan)
 						{
+							string layerManifestPath = Path.Combine(commonPath, layerModuleName + ".json");
+
 							ZipArchiveEntry manifest = zip.GetEntry(Path.GetFileName(layerManifestPath)) ?? throw new FileFormatException("Setup archive is missing Vulkan layer manifest file.");
 							manifest.ExtractToFile(layerManifestPath, true);
 
@@ -1144,19 +1101,11 @@ namespace ReShade.Setup
 								key.SetValue(layerManifestPath, 0, RegistryValueKind.DWord);
 							}
 						}
-						catch (SystemException ex)
-						{
-							UpdateStatusAndFinish(false, "Failed to install Vulkan layer manifest:\n" + ex.Message);
-							return;
-						}
-					}
 
-					if (currentInfo.targetOpenXR)
-					{
-						string layerManifestPathXR = Path.Combine(commonPath, layerModuleName + "_XR.json");
-
-						try
+						if (currentInfo.targetOpenXR)
 						{
+							string layerManifestPathXR = Path.Combine(commonPath, layerModuleName + "_XR.json");
+
 							ZipArchiveEntry manifest = zip.GetEntry(Path.GetFileName(layerManifestPathXR)) ?? throw new FileFormatException("Setup archive is missing OpenXR layer manifest file.");
 							manifest.ExtractToFile(layerManifestPathXR, true);
 
@@ -1166,28 +1115,22 @@ namespace ReShade.Setup
 								key.SetValue(layerManifestPathXR, 0, RegistryValueKind.DWord);
 							}
 						}
-						catch (SystemException ex)
-						{
-							UpdateStatusAndFinish(false, "Failed to install OpenXR layer manifest:\n" + ex.Message);
-							return;
-						}
 					}
 				}
-
-				var appConfig = new IniFile(Path.Combine(commonPath, "ReShadeApps.ini"));
-				if (appConfig.GetValue(string.Empty, "Apps", out string[] appKeys) == false || !appKeys.Contains(currentInfo.targetPath))
+				catch (SystemException ex)
 				{
-					List<string> appKeysList = appKeys?.ToList() ?? new List<string>();
-					appKeysList.Add(currentInfo.targetPath);
+					UpdateStatusAndFinish(false, "Failed to install Vulkan/OpenXR layer:\n" + ex.Message);
+					return;
+				}
 
-					appConfig.SetValue(string.Empty, "Apps", appKeysList.ToArray());
-					appConfig.SaveFile();
+				if (currentInfo.configPath == null)
+				{
+					UpdateStatusAndFinish(true, "Successfully installed Vulkan/OpenXR layer." + (isHeadless ? string.Empty : "\nClick the \"Finish\" button to exit the setup tool."));
+					return;
 				}
 			}
 			else
 			{
-				string parentPath = Path.GetDirectoryName(currentInfo.modulePath);
-
 				try
 				{
 					ZipArchiveEntry module = zip.GetEntry(currentInfo.is64Bit ? "ReShade64.dll" : "ReShade32.dll") ?? throw new FileFormatException("Setup archive is missing ReShade DLL file.");
@@ -1217,6 +1160,30 @@ In that event here are some steps you can try to resolve this:
 4) If none of the above helps, you can get support on the forums at https://reshade.me/forum. But search for your problem before
    creating a new topic, as somebody else may have already found a solution.
 ");
+			}
+
+			string basePath = Path.GetDirectoryName(currentInfo.configPath);
+
+			// Delete any conflicting ReShade installations
+			foreach (string conflictingModulePath in moduleNames.Select(moduleName => Path.Combine(basePath, moduleName)))
+			{
+				if (conflictingModulePath == currentInfo.modulePath)
+				{
+					continue;
+				}
+
+				try
+				{
+					if (GetModuleProductName(conflictingModulePath) == "ReShade")
+					{
+						File.Delete(conflictingModulePath);
+					}
+				}
+				catch (SystemException)
+				{
+					// Ignore errors
+					continue;
+				}
 			}
 
 			// Copy potential pre-made configuration file to target
@@ -1310,7 +1277,7 @@ In that event here are some steps you can try to resolve this:
 			{
 				currentInfo.presetPath = config.GetString("GENERAL", "PresetPath", string.Empty);
 
-				if (!string.IsNullOrEmpty(currentInfo.presetPath))
+				if (IsValidPath(currentInfo.presetPath))
 				{
 					// Change current directory so that "Path.GetFullPath" resolves correctly
 					string currentPath = Directory.GetCurrentDirectory();
@@ -1337,73 +1304,65 @@ In that event here are some steps you can try to resolve this:
 
 			InstallStep_Finish();
 		}
-		void InstallStep_UninstallReShadeModule()
+		void InstallStep_UninstallLayer()
 		{
-			if (currentInfo.targetApi == Api.Vulkan || currentInfo.targetOpenXR)
+			if (!isElevated)
 			{
-				if (!isElevated)
+				Dispatcher.Invoke(() =>
 				{
-					Dispatcher.Invoke(() =>
+					if (!RestartWithElevatedPrivileges())
 					{
-						if (!RestartWithElevatedPrivileges())
-						{
-							UpdateStatusAndFinish(false, "Failed to acquire elevated privileges to uninstall Vulkan layer.");
-						}
-					});
-					return;
-				}
-
-				var appConfig = new IniFile(Path.Combine(commonPath, "ReShadeApps.ini"));
-				if (appConfig.GetValue(string.Empty, "Apps", out string[] appKeys))
-				{
-					List<string> appKeysList = appKeys.ToList();
-					appKeysList.Remove(currentInfo.targetPath);
-					appConfig.SetValue(string.Empty, "Apps", appKeysList.ToArray());
-
-					if (appKeysList.Count == 0)
-					{
-						try
-						{
-							Directory.Delete(commonPath, true);
-
-							using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Khronos\Vulkan\ImplicitLayers"))
-							{
-								key.DeleteValue(Path.Combine(commonPath, "ReShade32.json"), false);
-								key.DeleteValue(Path.Combine(commonPath, "ReShade64.json"), false);
-							}
-
-							using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Khronos\OpenXR\1\ApiLayers\Implicit"))
-							{
-								key.DeleteValue(Path.Combine(commonPath, "ReShade32_XR.json"), false);
-								key.DeleteValue(Path.Combine(commonPath, "ReShade64_XR.json"), false);
-							}
-
-							if (Environment.Is64BitOperatingSystem)
-							{
-								using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Wow6432Node\Khronos\Vulkan\ImplicitLayers"))
-								{
-									key.DeleteValue(Path.Combine(commonPath, "ReShade32.json"), false);
-								}
-
-								using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Wow6432Node\Khronos\OpenXR\1\ApiLayers\Implicit"))
-								{
-									key.DeleteValue(Path.Combine(commonPath, "ReShade32_XR.json"), false);
-								}
-							}
-						}
-						catch (SystemException ex)
-						{
-							UpdateStatusAndFinish(false, "Failed to delete Vulkan layer manifest:\n" + ex.Message);
-							return;
-						}
+						UpdateStatusAndFinish(false, "Failed to acquire elevated privileges to uninstall Vulkan/OpenXR layer.");
 					}
-					else
-					{
-						appConfig.SaveFile();
-					}
-				}
+				});
+				return;
 			}
 
+			UpdateStatus("Uninstalling Vulkan/OpenXR layer ...");
+
+			try
+			{
+				using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Khronos\Vulkan\ImplicitLayers"))
+				{
+					key.DeleteValue(Path.Combine(commonPath, "ReShade32.json"), false);
+					key.DeleteValue(Path.Combine(commonPath, "ReShade64.json"), false);
+				}
+
+				using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Khronos\OpenXR\1\ApiLayers\Implicit"))
+				{
+					key.DeleteValue(Path.Combine(commonPath, "ReShade32_XR.json"), false);
+					key.DeleteValue(Path.Combine(commonPath, "ReShade64_XR.json"), false);
+				}
+
+				if (Environment.Is64BitOperatingSystem)
+				{
+					using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Wow6432Node\Khronos\Vulkan\ImplicitLayers"))
+					{
+						key.DeleteValue(Path.Combine(commonPath, "ReShade32.json"), false);
+					}
+
+					using (RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Wow6432Node\Khronos\OpenXR\1\ApiLayers\Implicit"))
+					{
+						key.DeleteValue(Path.Combine(commonPath, "ReShade32_XR.json"), false);
+					}
+				}
+
+				if (Directory.Exists(commonPath))
+				{
+					Directory.Delete(commonPath, true);
+				}
+			}
+			catch (SystemException ex)
+			{
+				UpdateStatusAndFinish(false, "Failed to uninstall Vulkan/OpenXR layer:\n" + ex.Message +
+					"\n\nMake sure no Vulkan or OpenXR application is still running!");
+				return;
+			}
+
+			UpdateStatusAndFinish(true, "Successfully uninstalled Vulkan/OpenXR layer." + (isHeadless ? string.Empty : "\nClick the \"Finish\" button to exit the setup tool."));
+		}
+		void InstallStep_UninstallReShadeModule()
+		{
 			try
 			{
 				string basePath = Path.GetDirectoryName(currentInfo.configPath);
@@ -1454,7 +1413,7 @@ In that event here are some steps you can try to resolve this:
 				}
 
 				// Delete all other existing ReShade installations too
-				foreach (string conflictingModuleName in new[] { "d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "opengl32.dll" })
+				foreach (string conflictingModuleName in moduleNames)
 				{
 					string conflictingModulePath = Path.Combine(basePath, conflictingModuleName);
 
@@ -1561,11 +1520,7 @@ In that event here are some steps you can try to resolve this:
 				{
 					string[] extensions = { "*.png", "*.jpg", "*.jpeg" };
 
-					string path = extensions.SelectMany(ext => Directory.EnumerateFiles(tempPath, ext, SearchOption.AllDirectories)).Select(x => Path.GetDirectoryName(x)).OrderBy(x => x.Length).FirstOrDefault();
-					if (!string.IsNullOrEmpty(path))
-					{
-						tempPathTextures = tempPathTextures != null ? tempPathTextures.Union(path).ToString() : path;
-					}
+					tempPathTextures = extensions.SelectMany(ext => Directory.EnumerateFiles(tempPath, ext, SearchOption.AllDirectories)).Select(x => Path.GetDirectoryName(x)).OrderBy(x => x.Length).FirstOrDefault();
 				}
 
 				// Skip any effects not in the shader directory
@@ -1765,16 +1720,11 @@ In that event here are some steps you can try to resolve this:
 				}
 			}
 
-			string basePath = Path.GetDirectoryName(currentInfo.configPath);
-			string targetPathAddon = Path.GetDirectoryName(currentInfo.targetPath);
-			string targetPathEffects = Path.GetFullPath(Path.Combine(basePath, addon.EffectInstallPath));
+			var globalConfig = new IniFile(Path.Combine(Path.GetDirectoryName(currentInfo.targetPath), "ReShade.ini"));
 
-			string globalConfigPath = Path.Combine(targetPathAddon, "ReShade.ini");
-			if (File.Exists(globalConfigPath))
-			{
-				var globalConfig = new IniFile(globalConfigPath);
-				targetPathAddon = globalConfig.GetString("ADDON", "AddonPath", targetPathAddon);
-			}
+			string basePath = Path.GetDirectoryName(currentInfo.configPath);
+			string targetPathAddon = globalConfig.GetString("ADDON", "AddonPath", Path.GetDirectoryName(currentInfo.targetPath));
+			string targetPathEffects = Path.GetFullPath(Path.Combine(basePath, addon.EffectInstallPath));
 
 			try
 			{
@@ -1941,6 +1891,21 @@ In that event here are some steps you can try to resolve this:
 
 			Close();
 		}
+		void OnUninstallLayerButtonClick(object sender, RoutedEventArgs e)
+		{
+			if (MessageBox.Show(this, "This removes the Vulkan/OpenXR layer, so ReShade stops working in every Vulkan or OpenXR application it was installed to.\nTheir configuration and effect files are kept, so installing ReShade again restores them.\n\nDo you want to continue?", "Warning", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+			{
+				return;
+			}
+
+			appPage.Cancel();
+			UninstallLayerButton.Visibility = Visibility.Collapsed;
+
+			currentInfo = new InstallInfo();
+			currentOperation = InstallOperation.UninstallLayer;
+
+			RunTaskWithExceptionHandling(InstallStep_UninstallLayer);
+		}
 
 		void OnCurrentPageNavigated(object sender, NavigationEventArgs e)
 		{
@@ -1952,6 +1917,9 @@ In that event here are some steps you can try to resolve this:
 
 			SkipButton.Visibility = isSkippable ? Visibility.Visible : Visibility.Collapsed;
 			CancelButton.Visibility = isSkippable ? Visibility.Collapsed : Visibility.Visible;
+
+			// Only offer to uninstall the Vulkan/OpenXR layer on the initial page, before an application was selected
+			UninstallLayerButton.Visibility = e.Content is SelectAppPage && Directory.Exists(commonPath) ? Visibility.Visible : Visibility.Collapsed;
 
 			BackButton.IsEnabled = isFinished;
 			CancelButton.IsEnabled = !(e.Content is StatusPage);

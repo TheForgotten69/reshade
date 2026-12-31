@@ -59,12 +59,22 @@ reshade::api::device *reshade::vulkan::command_queue_impl::get_device()
 
 reshade::api::command_queue_type reshade::vulkan::command_queue_impl::get_type() const
 {
-	static_assert(
-		api::command_queue_type::graphics == VK_QUEUE_GRAPHICS_BIT &&
-		api::command_queue_type::compute == VK_QUEUE_COMPUTE_BIT &&
-		api::command_queue_type::copy == VK_QUEUE_TRANSFER_BIT);
-
-	return static_cast<api::command_queue_type>(_queue_family_props.queueFlags);
+	switch (_queue_family_props.queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT))
+	{
+	case VK_QUEUE_GRAPHICS_BIT:
+		return api::command_queue_type::graphics | api::command_queue_type::copy;
+	case VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT:
+	case VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT:
+		// All commands that are allowed on a queue that supports transfer operations are also allowed on a queue that supports either graphics or compute operations
+		return api::command_queue_type::graphics | api::command_queue_type::compute | api::command_queue_type::copy;
+	case VK_QUEUE_COMPUTE_BIT:
+	case VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT:
+		return api::command_queue_type::compute | api::command_queue_type::copy;
+	case VK_QUEUE_TRANSFER_BIT:
+		return api::command_queue_type::copy;
+	default:
+		return static_cast<api::command_queue_type>(0);
+	}
 }
 
 void reshade::vulkan::command_queue_impl::wait_idle() const
@@ -82,8 +92,11 @@ void reshade::vulkan::command_queue_impl::flush_immediate_command_list() const
 }
 void reshade::vulkan::command_queue_impl::flush_immediate_command_list(VkSubmitInfo *wait_semaphore_info) const
 {
-	if (_immediate_cmd_list != nullptr)
-		_immediate_cmd_list->flush(wait_semaphore_info);
+	if (_immediate_cmd_list == nullptr)
+		return;
+	if (_present_wait_info != nullptr && wait_semaphore_info != _present_wait_info && _present_wait_info->waitSemaphoreCount != 0)
+		_immediate_cmd_list->flush(_present_wait_info);
+	_immediate_cmd_list->flush(wait_semaphore_info);
 }
 
 void reshade::vulkan::command_queue_impl::begin_debug_event(const char *label, const float color[4])
@@ -160,28 +173,26 @@ bool reshade::vulkan::command_queue_impl::wait(api::fence fence, uint64_t value)
 }
 bool reshade::vulkan::command_queue_impl::signal(api::fence fence, uint64_t value)
 {
-	const VkSemaphore signal_semaphore = (VkSemaphore)fence.handle;
+	flush_immediate_command_list();
 
-	const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const VkSemaphore signal_semaphore = (VkSemaphore)fence.handle;
 
 	VkTimelineSemaphoreSubmitInfo signal_semaphore_info { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
 	signal_semaphore_info.signalSemaphoreValueCount = 1;
 	signal_semaphore_info.pSignalSemaphoreValues = &value;
 
 	VkSubmitInfo submit_info { VK_STRUCTURE_TYPE_SUBMIT_INFO, &signal_semaphore_info };
-	submit_info.pWaitDstStageMask = &wait_stage;
 	submit_info.signalSemaphoreCount = 1;
 	submit_info.pSignalSemaphores = &signal_semaphore;
-
-	flush_immediate_command_list(&submit_info);
 
 	return vk.QueueSubmit(_orig, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS;
 }
 
 void reshade::vulkan::command_queue_impl::wait_and_signal(VkSubmitInfo *wait_semaphore_info)
 {
-	assert(wait_semaphore_info != nullptr && wait_semaphore_info->waitSemaphoreCount != 0);
+	assert(wait_semaphore_info != nullptr);
 
+	// The wait semaphore list may be empty, in which case this submit only signals (the first synchronization scope of a semaphore signal operation includes all commands that occur earlier in submission order on this queue)
 	VkSubmitInfo submit_info { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	submit_info.waitSemaphoreCount = wait_semaphore_info->waitSemaphoreCount;
 	submit_info.pWaitSemaphores = wait_semaphore_info->pWaitSemaphores;
@@ -204,8 +215,8 @@ uint64_t reshade::vulkan::command_queue_impl::get_timestamp_frequency() const
 	if (_queue_family_props.timestampValidBits == 0)
 		return 0;
 
-	VkPhysicalDeviceProperties device_props = {};
-	vk.GetPhysicalDeviceProperties(_device->_physical_device, &device_props);
+	VkPhysicalDeviceProperties2 device_props { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	vk.GetPhysicalDeviceProperties2(_device->_physical_device, &device_props);
 
-	return static_cast<uint64_t>(1000000000ull / device_props.limits.timestampPeriod);
+	return static_cast<uint64_t>(1000000000ull / device_props.properties.limits.timestampPeriod);
 }
