@@ -79,6 +79,8 @@ static bool on_end_render_pass(command_list *cmd_list)
 
 	device *const device = cmd_list->get_device();
 	const auto data = device->get_private_data<device_data>();
+	if (data->main_runtime == nullptr)
+		return false; // The application may render before it creates a swap chain
 
 	// Optionally ignore render targets that do not match the effect runtime back buffer dimensions
 	if (s_filter_width_and_height)
